@@ -101,7 +101,25 @@ sys_mem_soft_gib = 20
 sys_mem_idle_shed_gib = 14
 sys_mem_emergency_gib = 10
 nvme_spill_fallback_dir = "/var/tmp/loom-slots"  # Optional cold tier off tmpfs
+nvme_spill_enabled = false
 notify_on_stage3 = true
 ```
+
+Slot-class thresholds and header names are also config:
+
+```toml
+[radix]
+primary_token_threshold = 8192
+ephemeral_max_tokens = 256
+ephemeral_token_ceiling = 2048
+
+[headers]
+session = "X-Loom-Session"
+lane = "X-Loom-Lane"
+priority = "X-Loom-Priority"
+eco_lane_value = "eco"
+```
+
+`[[route]]` matchers are `match_path`, `match_path_prefix`, `match_header`, `match_model`, `max_tokens_lte`, and `min_tokens_gte`. `protocol` is `openai`, `anthropic`, or `systemone`. A llama worker can set `slot_save_path` and `unload_path`.
 
 The loom source spec itself does not define `[memory_guard]`. The table above is recorded here so the sibling contract is visible from this repo.

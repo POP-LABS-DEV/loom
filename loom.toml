@@ -1,0 +1,101 @@
+# Machine config for this Strix Halo laptop.
+# llama-swap currently owns 127.0.0.1:8080. Stop it before binding loomd there.
+
+[server]
+listen_tcp = "127.0.0.1:8080"
+listen_uds = "/run/loom/loom.sock"
+metrics_addr = "127.0.0.1:9108"
+slab_pool_mb = 256
+slab_bytes = 2097152
+
+[spill]
+dir = "/run/loom/slots"
+max_bytes = "16 GiB"
+min_tokens_to_spill = 8192
+
+[npu_arbiter]
+enabled = true
+device_path = "/dev/accel/accel0"
+power_supply_glob = "/sys/class/power_supply/AC*/online"
+flm_idle_unload_s = 60
+handoff_drain_ms = 500
+battery_defer_p2_ms = 30000
+ac_spill_p2_to_fallback = true
+
+[radix]
+primary_token_threshold = 8192
+ephemeral_max_tokens = 256
+ephemeral_token_ceiling = 2048
+
+[headers]
+session = "X-Loom-Session"
+lane = "X-Loom-Lane"
+priority = "X-Loom-Priority"
+eco_lane_value = "eco"
+
+[memory_guard]
+enabled = true
+psi_trigger = "some 150000 1000000"
+sys_mem_soft_gib = 20
+sys_mem_idle_shed_gib = 14
+sys_mem_emergency_gib = 10
+nvme_spill_fallback_dir = "/var/tmp/loom-slots"
+nvme_spill_enabled = false
+notify_on_stage3 = true
+
+[[worker]]
+id = "gpu-primary"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8081"
+slots_total = 4
+primary_slots = [0, 1]
+ephemeral_slots = [2, 3]
+slot_save_path = "/run/loom/slots"
+models = ["qwen3.8-flash-next-uncensored"]
+
+[[worker]]
+id = "npu-systemone"
+kind = "flm_systemone_http"
+endpoint = "http://127.0.0.1:52625"
+device_class = "XDNA0"
+xclbin_owner = "flm"
+models = ["d1-omni:2b"]
+
+[[route]]
+name = "systemone-gateway"
+match_path = "/v1/systemone"
+protocol = "systemone"
+target_worker = "npu-systemone"
+respect_priority_header = true
+
+[[route]]
+name = "systemone-models"
+match_path_prefix = "/v1/systemone/"
+protocol = "systemone"
+target_worker = "npu-systemone"
+
+[[route]]
+name = "systemone-decisions"
+match_path = "/v1/decisions"
+protocol = "systemone"
+target_worker = "npu-systemone"
+
+[[route]]
+name = "eco-subagent"
+match_header = { "X-Loom-Lane" = "eco" }
+max_tokens_lte = 256
+target_worker = "gpu-primary"
+slot_class = "ephemeral"
+
+[[route]]
+name = "anthropic-messages"
+match_path = "/v1/messages"
+protocol = "anthropic"
+target_worker = "gpu-primary"
+slot_class = "primary"
+
+[[route]]
+name = "primary-coding"
+default = true
+target_worker = "gpu-primary"
+slot_class = "primary"

@@ -2,7 +2,7 @@
 
 `loom` is a zero-allocation Rust inference router and local NPU arbiter for AI coding and desktop automation on Strix Halo. It listens on `127.0.0.1:8080` and `/run/loom/loom.sock`, then routes coding agents and always-on desktop daemons to local backends: `llama-server`, in-process `libllama` plus `libggml-xdna.so` speculative workers, and `flm serve` SystemOne sidecars.
 
-Status: spec only, no code yet.
+Status: M3. Routing, slot class, spill, NPU leases, Anthropic `/v1/messages`, and memguard come from `loom.toml`. Lab `loomd` still listens on `18080` so `llama-swap` can keep `8080`.
 
 ## Docs
 
@@ -22,7 +22,7 @@ Status: spec only, no code yet.
 
 ## Layout
 
-Empty directories under `crates/` and `tests/` are the intended workspace. There is no `Cargo.toml` and no source yet.
+The Cargo workspace lives under `crates/`. M1 implements `loom-wire`, `loomd` OpenAI passthrough, and a thin `/v1/systemone` gateway. M2 implements `loom-radix` prefix pinning and `loomctl replay-trace`. M3 implements config-driven routing, slot spill, `loom-arbiter`, Anthropic translation, and memguard. `loom-spec` remains an M4 stub.
 
 ```text
 loom/
@@ -36,6 +36,17 @@ loom/
 │   ├── loom-metrics/
 │   ├── loomd/
 │   └── loomctl/
-├── tests/
-└── docs/
+├── docs/
+├── loom.toml
+└── Cargo.toml
+```
+
+Local bring-up, without taking `8080` from `llama-swap` yet:
+
+```sh
+just llama-smoke    # multi-slot llama-server on 127.0.0.1:8081
+just flm            # flm serve --decision d1-omni:2b on 52625
+# edit listen_tcp if 8080 is still occupied, then:
+just run
+just replay         # interleaved prefix-cache bench against loomd on 18080
 ```
