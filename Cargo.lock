@@ -398,6 +398,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-radix"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "loom-core",
+]
+
+[[package]]
 name = "loom-spec"
 version = "0.1.0"
 

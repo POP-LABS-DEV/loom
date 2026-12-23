@@ -1,0 +1,12 @@
+[package]
+name = "loom-radix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "BLAKE3 prefix radix tree and slot pinning (M2)"
+
+[dependencies]
+blake3.workspace = true
+loom-core.workspace = true
