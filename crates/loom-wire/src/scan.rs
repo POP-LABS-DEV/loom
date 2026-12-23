@@ -1,0 +1,331 @@
+use blake3::Hasher;
+use memchr::memchr;
+use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn slice(self, body: &[u8]) -> &[u8] {
+        &body[self.start..self.end]
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Scan {
+    pub open_brace: Option<usize>,
+    pub model: Option<Span>,
+    pub stream: Option<bool>,
+    pub cache_prompt: Option<bool>,
+    pub max_tokens: Option<u32>,
+    pub id_slot: Option<i32>,
+    pub id_slot_value: Option<Span>,
+    pub messages: Option<Span>,
+    pub system: Option<Span>,
+    pub prefix_hash: [u8; 32],
+}
+
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum ScanError {
+    #[error("request body is not a JSON object")]
+    NotObject,
+    #[error("truncated JSON")]
+    Truncated,
+    #[error("invalid JSON")]
+    Invalid,
+}
+
+/// Scan a JSON request body without building a DOM.
+///
+/// Field spans point at raw value bytes. String spans exclude the surrounding quotes.
+pub fn scan_request(body: &[u8]) -> Result<Scan, ScanError> {
+    let mut cur = Cursor { body, pos: 0 };
+    cur.skip_ws();
+    let open = cur.pos;
+    if cur.peek() != Some(b'{') {
+        return Err(ScanError::NotObject);
+    }
+    cur.pos += 1;
+
+    let mut scan = Scan {
+        open_brace: Some(open),
+        ..Scan::default()
+    };
+    let mut hasher = Hasher::new();
+
+    loop {
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b'}') => {
+                break;
+            }
+            Some(b'"') => {}
+            Some(_) => return Err(ScanError::Invalid),
+            None => return Err(ScanError::Truncated),
+        }
+
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if cur.next() != Some(b':') {
+            return Err(ScanError::Invalid);
+        }
+        cur.skip_ws();
+        let value_start = cur.pos;
+        cur.skip_value()?;
+        let value = Span {
+            start: value_start,
+            end: cur.pos,
+        };
+
+        match key {
+            b"model" => scan.model = string_inner(body, value),
+            b"stream" => scan.stream = parse_bool(value.slice(body)),
+            b"cache_prompt" => scan.cache_prompt = parse_bool(value.slice(body)),
+            b"max_tokens" => scan.max_tokens = parse_u32(value.slice(body)),
+            b"id_slot" => {
+                scan.id_slot = parse_i32(value.slice(body));
+                scan.id_slot_value = Some(value);
+            }
+            b"messages" => {
+                scan.messages = Some(value);
+                hasher.update(value.slice(body));
+            }
+            b"system" => {
+                scan.system = Some(value);
+                hasher.update(value.slice(body));
+            }
+            _ => {}
+        }
+
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b',') => cur.pos += 1,
+            Some(b'}') => {}
+            Some(_) => return Err(ScanError::Invalid),
+            None => return Err(ScanError::Truncated),
+        }
+    }
+
+    scan.prefix_hash = *hasher.finalize().as_bytes();
+    Ok(scan)
+}
+
+fn string_inner(body: &[u8], value: Span) -> Option<Span> {
+    let bytes = value.slice(body);
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        Some(Span {
+            start: value.start + 1,
+            end: value.end - 1,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_bool(raw: &[u8]) -> Option<bool> {
+    match raw {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_u32(raw: &[u8]) -> Option<u32> {
+    std::str::from_utf8(raw).ok()?.parse().ok()
+}
+
+fn parse_i32(raw: &[u8]) -> Option<i32> {
+    std::str::from_utf8(raw).ok()?.parse().ok()
+}
+
+struct Cursor<'a> {
+    body: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.body.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<&'a [u8], ScanError> {
+        if self.next() != Some(b'"') {
+            return Err(ScanError::Invalid);
+        }
+        let start = self.pos;
+        loop {
+            let rest = &self.body[self.pos..];
+            let Some(rel) = memchr(b'"', rest) else {
+                return Err(ScanError::Truncated);
+            };
+            let quote = self.pos + rel;
+            let mut escapes = 0;
+            let mut i = quote;
+            while i > start && self.body[i - 1] == b'\\' {
+                escapes += 1;
+                i -= 1;
+            }
+            if escapes % 2 == 0 {
+                let key = &self.body[start..quote];
+                self.pos = quote + 1;
+                return Ok(key);
+            }
+            self.pos = quote + 1;
+        }
+    }
+
+    fn skip_value(&mut self) -> Result<(), ScanError> {
+        match self.peek() {
+            Some(b'"') => {
+                self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => self.skip_container(b'{', b'}'),
+            Some(b'[') => self.skip_container(b'[', b']'),
+            Some(b't') => self.skip_literal(b"true"),
+            Some(b'f') => self.skip_literal(b"false"),
+            Some(b'n') => self.skip_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            Some(_) => Err(ScanError::Invalid),
+            None => Err(ScanError::Truncated),
+        }
+    }
+
+    fn skip_literal(&mut self, lit: &[u8]) -> Result<(), ScanError> {
+        if self.body[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else if self.pos + lit.len() > self.body.len() {
+            Err(ScanError::Truncated)
+        } else {
+            Err(ScanError::Invalid)
+        }
+    }
+
+    fn skip_number(&mut self) -> Result<(), ScanError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(ScanError::Invalid);
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac {
+                return Err(ScanError::Invalid);
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp {
+                return Err(ScanError::Invalid);
+            }
+        }
+        if self.pos == start {
+            Err(ScanError::Invalid)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn skip_container(&mut self, open: u8, close: u8) -> Result<(), ScanError> {
+        if self.next() != Some(open) {
+            return Err(ScanError::Invalid);
+        }
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(byte) if byte == close => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(b'"') if open == b'{' => {
+                    self.parse_string()?;
+                    self.skip_ws();
+                    if self.next() != Some(b':') {
+                        return Err(ScanError::Invalid);
+                    }
+                    self.skip_ws();
+                    self.skip_value()?;
+                }
+                Some(_) => self.skip_value()?,
+                None => return Err(ScanError::Truncated),
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(byte) if byte == close => {}
+                Some(_) => return Err(ScanError::Invalid),
+                None => return Err(ScanError::Truncated),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_chat_fields_without_dom() {
+        let body = br#"{
+            "model": "qwen",
+            "stream": true,
+            "max_tokens": 128,
+            "id_slot": 2,
+            "messages": [{"role":"user","content":"hi \"there\""}]
+        }"#;
+        let scan = scan_request(body).unwrap();
+        assert_eq!(scan.model.unwrap().slice(body), b"qwen");
+        assert_eq!(scan.stream, Some(true));
+        assert_eq!(scan.max_tokens, Some(128));
+        assert_eq!(scan.id_slot, Some(2));
+        assert!(scan.messages.is_some());
+        assert_eq!(scan.open_brace, Some(0));
+    }
+
+    #[test]
+    fn hashes_system_and_messages() {
+        let a = scan_request(br#"{"system":"abc","messages":[]}"#).unwrap();
+        let b = scan_request(br#"{"system":"abc","messages":[]}"#).unwrap();
+        let c = scan_request(br#"{"system":"abd","messages":[]}"#).unwrap();
+        assert_eq!(a.prefix_hash, b.prefix_hash);
+        assert_ne!(a.prefix_hash, c.prefix_hash);
+    }
+
+    #[test]
+    fn rejects_non_object() {
+        assert_eq!(scan_request(br#"[]"#), Err(ScanError::NotObject));
+    }
+}
