@@ -9,6 +9,7 @@ members = [
   "crates/loom-backend",
   "crates/loom-metrics",
   "crates/loomd",
+  "crates/loomctl",
 ]
 
 [workspace.package]
