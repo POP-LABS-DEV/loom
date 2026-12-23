@@ -2,12 +2,13 @@
 resolver = "3"
 members = [
   "crates/loom-core",
-  "crates/loom-spec",
-  "crates/loom-wire",
-  "crates/loom-metrics",
-  "crates/loom-backend",
   "crates/loom-radix",
+  "crates/loom-wire",
   "crates/loom-arbiter",
+  "crates/loom-spec",
+  "crates/loom-backend",
+  "crates/loom-metrics",
+  "crates/loomd",
 ]
 
 [workspace.package]
@@ -19,9 +20,16 @@ publish = false
 
 [workspace.dependencies]
 loom-core = { path = "crates/loom-core" }
+loom-radix = { path = "crates/loom-radix" }
+loom-wire = { path = "crates/loom-wire" }
+loom-backend = { path = "crates/loom-backend" }
+loom-metrics = { path = "crates/loom-metrics" }
+loom-arbiter = { path = "crates/loom-arbiter" }
 
+anyhow = "1"
 blake3 = "1"
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 hdrhistogram = "7"
 http = "1"
 http-body-util = "0.1"
@@ -39,6 +47,7 @@ itoa = "1"
 memchr = "2"
 quanta = "0.12"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = [
   "macros",
@@ -52,6 +61,7 @@ tokio = { version = "1", features = [
 ] }
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.release]
 lto = "thin"
