@@ -1,0 +1,14 @@
+[package]
+name = "loom-arbiter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "NPU lease manager and power policy (M3)"
+
+[dependencies]
+loom-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
