@@ -4,6 +4,8 @@ members = [
   "crates/loom-core",
   "crates/loom-spec",
   "crates/loom-wire",
+  "crates/loom-metrics",
+  "crates/loom-backend",
 ]
 
 [workspace.package]
@@ -14,12 +16,38 @@ license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
+loom-core = { path = "crates/loom-core" }
+
 blake3 = "1"
 bytes = "1"
+hdrhistogram = "7"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = [
+  "tokio",
+  "http1",
+  "http2",
+  "server",
+  "server-auto",
+  "client",
+  "client-legacy",
+] }
 itoa = "1"
 memchr = "2"
+quanta = "0.12"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "net",
+  "signal",
+  "io-util",
+  "sync",
+  "time",
+  "fs",
+] }
 toml = "0.8"
 
 [profile.release]

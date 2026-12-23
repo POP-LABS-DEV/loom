@@ -1,0 +1,18 @@
+[package]
+name = "loom-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "HTTP backends for llama-server and flm SystemOne"
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+loom-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
