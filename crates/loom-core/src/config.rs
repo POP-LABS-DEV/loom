@@ -491,7 +491,14 @@ impl SpeculationProfile {
     }
 
     pub fn is_available(self) -> bool {
-        matches!(self, Self::XdnaSuffix | Self::NgramCache)
+        matches!(
+            self,
+            Self::XdnaSuffix | Self::Mtp | Self::Eagle3 | Self::Dflash2 | Self::NgramCache
+        )
+    }
+
+    pub fn uses_llama_draft(self) -> bool {
+        matches!(self, Self::Mtp | Self::Eagle3 | Self::Dflash2)
     }
 }
 
@@ -952,6 +959,11 @@ impl WorkerConfig {
         {
             return self.device_class == Some(DeviceClass::XDNA0)
                 || self.target_device == Some(DeviceClass::XDNA0);
+        }
+        if self.kind == WorkerKind::LocalSpecFfi && self.speculation_profile().uses_llama_draft() {
+            return self.device_class == Some(DeviceClass::XDNA0)
+                || self.target_device == Some(DeviceClass::XDNA0)
+                || self.draft_device == Some(DeviceClass::XDNA0);
         }
         self.device_class == Some(DeviceClass::XDNA0)
             || self.draft_device == Some(DeviceClass::XDNA0)
@@ -1642,6 +1654,34 @@ mod tests {
                 profile
             );
         }
+        let gpu_draft = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+
+            [[worker]]
+            id = "hybrid-spec"
+            kind = "local_spec_ffi"
+            engine = "mock"
+            speculation_profile = "mtp"
+            target_device = "ROCm0"
+            draft_device = "ROCm0"
+            xclbin_owner = "ggml-xdna"
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap();
+        assert!(!gpu_draft.worker("hybrid-spec").unwrap().needs_npu());
+
         let err = Config::from_toml_str(
             r#"
             [server]
