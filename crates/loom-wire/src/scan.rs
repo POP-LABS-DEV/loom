@@ -25,6 +25,7 @@ pub struct Scan {
     pub id_slot_value: Option<Span>,
     pub messages: Option<Span>,
     pub system: Option<Span>,
+    pub tools: Option<Span>,
     pub prefix_hash: [u8; 32],
 }
 
@@ -97,6 +98,10 @@ pub fn scan_request(body: &[u8]) -> Result<Scan, ScanError> {
                 scan.system = Some(value);
                 hasher.update(value.slice(body));
             }
+            b"tools" => {
+                scan.tools = Some(value);
+                hasher.update(value.slice(body));
+            }
             _ => {}
         }
 
@@ -141,29 +146,29 @@ fn parse_i32(raw: &[u8]) -> Option<i32> {
     std::str::from_utf8(raw).ok()?.parse().ok()
 }
 
-struct Cursor<'a> {
-    body: &'a [u8],
-    pos: usize,
+pub(crate) struct Cursor<'a> {
+    pub(crate) body: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.body.get(self.pos).copied()
     }
 
-    fn next(&mut self) -> Option<u8> {
+    pub(crate) fn next(&mut self) -> Option<u8> {
         let byte = self.peek()?;
         self.pos += 1;
         Some(byte)
     }
 
-    fn skip_ws(&mut self) {
+    pub(crate) fn skip_ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
             self.pos += 1;
         }
     }
 
-    fn parse_string(&mut self) -> Result<&'a [u8], ScanError> {
+    pub(crate) fn parse_string(&mut self) -> Result<&'a [u8], ScanError> {
         if self.next() != Some(b'"') {
             return Err(ScanError::Invalid);
         }
@@ -189,7 +194,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn skip_value(&mut self) -> Result<(), ScanError> {
+    pub(crate) fn skip_value(&mut self) -> Result<(), ScanError> {
         match self.peek() {
             Some(b'"') => {
                 self.parse_string()?;

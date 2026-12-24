@@ -17,7 +17,7 @@ use loom_core::{
 use loom_metrics::Metrics;
 use loom_radix::{AssignRequest, SlotPlan, SlotScheduler, SpillSettings, estimate_tokens};
 use loom_spec::SpecWorker;
-use loom_wire::{SlabPool, SseScanner, plan_splice, scan_request};
+use loom_wire::{CanonicalizeOpts, SlabPool, SseScanner, canonicalize, plan_splice, scan_request};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -57,6 +57,35 @@ impl Proxy {
         self.config.read().expect("config").clone()
     }
 
+    fn maybe_canonicalize(&self, body: Bytes) -> Bytes {
+        let config = self.config();
+        if !config.canonicalize.enabled || body.is_empty() {
+            return body;
+        }
+        let start = self.metrics.now();
+        let mut slab = self.slabs.checkout();
+        let rewritten = canonicalize(
+            &body,
+            CanonicalizeOpts {
+                pin_timestamps: config.canonicalize.pin_timestamps,
+                sort_tool_keys: config.canonicalize.sort_tool_keys,
+            },
+            &mut slab,
+        );
+        self.metrics.record_canonicalize_us(start);
+        match rewritten {
+            Ok(_) => {
+                let out = slab.split().freeze();
+                self.slabs.checkin(slab);
+                out
+            }
+            Err(_) => {
+                self.slabs.checkin(slab);
+                body
+            }
+        }
+    }
+
     pub async fn dispatch(&self, req: Request<Incoming>) -> Response<ResponseBody> {
         let config = self.config();
         let method = req.method().clone();
@@ -71,6 +100,7 @@ impl Proxy {
             Ok(body) => body,
             Err(err) => return text_response(StatusCode::BAD_REQUEST, err.to_string()),
         };
+        let body = self.maybe_canonicalize(body);
 
         if self
             .memguard
@@ -248,7 +278,7 @@ impl Proxy {
         if decision.protocol == RouteProtocol::Anthropic {
             match request_to_openai(&body) {
                 Ok((translated, stream)) => {
-                    upstream_body = translated;
+                    upstream_body = self.maybe_canonicalize(translated);
                     upstream_path = "/v1/chat/completions".to_string();
                     anthropic_stream = stream;
                 }
@@ -402,6 +432,7 @@ impl Proxy {
                 sched.plan(
                     AssignRequest {
                         system: scan.system.map(|span| span.slice(body)),
+                        tools: scan.tools.map(|span| span.slice(body)),
                         messages: scan.messages.map(|span| span.slice(body)),
                         max_tokens: scan.max_tokens,
                         client_slot: scan.id_slot,

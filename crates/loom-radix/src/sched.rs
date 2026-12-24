@@ -1,4 +1,4 @@
-use crate::fingerprint::{estimate_tokens, fingerprint};
+use crate::fingerprint::{estimate_tokens, fingerprint_with_tools};
 use crate::tree::{RadixTree, SlotState};
 use blake3::Hasher;
 use loom_core::{ClassifyPolicy, PrefixKey, SlotClass, SlotId, WorkerId};
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub struct AssignRequest<'a> {
     pub system: Option<&'a [u8]>,
+    pub tools: Option<&'a [u8]>,
     pub messages: Option<&'a [u8]>,
     pub max_tokens: Option<u32>,
     pub client_slot: Option<i32>,
@@ -149,7 +150,7 @@ impl SlotScheduler {
     }
 
     pub fn plan(&mut self, req: AssignRequest<'_>, spill: Option<&SpillSettings>) -> SlotPlan {
-        let key = fingerprint(req.system, req.messages);
+        let key = fingerprint_with_tools(req.system, req.tools, req.messages);
         let est_tokens = estimate_tokens(req.system, req.messages);
         let class = classify(
             req.lane,
@@ -518,6 +519,7 @@ mod tests {
     ) -> AssignRequest<'a> {
         AssignRequest {
             system: Some(system),
+            tools: None,
             messages: Some(messages),
             max_tokens,
             client_slot: None,

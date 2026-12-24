@@ -1,10 +1,12 @@
 //! Zero-allocation request scan, payload splice, SSE framing, and slab pool.
 
+mod canonicalize;
 mod scan;
 mod slab;
 mod splice;
 mod sse;
 
+pub use canonicalize::{CanonicalizeOpts, canonicalize};
 pub use scan::{Scan, ScanError, Span, scan_request};
 pub use slab::SlabPool;
 pub use splice::{SlotPrefix, SplicePlan, plan_splice};

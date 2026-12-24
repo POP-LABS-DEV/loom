@@ -4,10 +4,10 @@ mod config;
 mod route;
 
 pub use config::{
-    ClassifyPolicy, Config, ConfigError, DeviceClass, GroupConfig, HeaderConfig, MemoryGuardConfig,
-    NpuArbiterConfig, NpuPriority, RadixConfig, RouteConfig, RouteProtocol, ServerConfig,
-    SlotClass, SpecEngineKind, SpillConfig, SupervisorConfig, WorkerConfig, WorkerKind,
-    expand_home_str, parse_byte_size,
+    CanonicalizeConfig, ClassifyPolicy, Config, ConfigError, DeviceClass, GroupConfig,
+    HeaderConfig, MemoryGuardConfig, NpuArbiterConfig, NpuPriority, RadixConfig, RouteConfig,
+    RouteProtocol, ServerConfig, SlotClass, SpecEngineKind, SpillConfig, SupervisorConfig,
+    WorkerConfig, WorkerKind, expand_home_str, parse_byte_size,
 };
 pub use route::{RouteDecision, RouteFacts, match_route};
 

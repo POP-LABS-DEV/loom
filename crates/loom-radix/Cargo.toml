@@ -10,3 +10,7 @@ description = "BLAKE3 prefix radix tree and slot pinning (M2)"
 [dependencies]
 blake3.workspace = true
 loom-core.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+loom-wire.workspace = true

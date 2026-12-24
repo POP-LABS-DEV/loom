@@ -15,6 +15,7 @@ pub struct Metrics {
     systemone_us: Mutex<Histogram<u64>>,
     spill_restore_ms: Mutex<Histogram<u64>>,
     npu_handoff_ms: Mutex<Histogram<u64>>,
+    canonicalize_us: Mutex<Histogram<u64>>,
     prompt_tokens: AtomicU64,
     cached_tokens: AtomicU64,
     memory_stage: AtomicU8,
@@ -32,6 +33,7 @@ impl Metrics {
             systemone_us: Mutex::new(Histogram::new(3).expect("systemone histogram")),
             spill_restore_ms: Mutex::new(Histogram::new(3).expect("spill histogram")),
             npu_handoff_ms: Mutex::new(Histogram::new(3).expect("handoff histogram")),
+            canonicalize_us: Mutex::new(Histogram::new(3).expect("canonicalize histogram")),
             prompt_tokens: AtomicU64::new(0),
             cached_tokens: AtomicU64::new(0),
             memory_stage: AtomicU8::new(0),
@@ -81,6 +83,15 @@ impl Metrics {
             .record(ms.max(1));
     }
 
+    pub fn record_canonicalize_us(&self, start_raw: u64) {
+        let us = self.clock.delta(start_raw, self.clock.raw()).as_micros() as u64;
+        let _ = self
+            .canonicalize_us
+            .lock()
+            .expect("canonicalize histogram")
+            .record(us.max(1));
+    }
+
     pub fn record_npu_handoff_ms(&self, ms: u64) {
         let _ = self
             .npu_handoff_ms
@@ -119,6 +130,7 @@ impl Metrics {
         let systemone = self.systemone_us.lock().expect("systemone histogram");
         let spill = self.spill_restore_ms.lock().expect("spill histogram");
         let handoff = self.npu_handoff_ms.lock().expect("handoff histogram");
+        let canonicalize = self.canonicalize_us.lock().expect("canonicalize histogram");
         format!(
             "\
 # TYPE loom_requests_total counter
@@ -141,6 +153,8 @@ systemone_route_us{{quantile=\"0.99\"}} {}
 spill_restore_ms{{quantile=\"0.99\"}} {}
 # TYPE npu_lease_handoff_ms summary
 npu_lease_handoff_ms{{quantile=\"0.99\"}} {}
+# TYPE canonicalize_us summary
+canonicalize_us{{quantile=\"0.99\"}} {}
 # TYPE kv_cache_hit_ratio gauge
 kv_cache_hit_ratio {}
 # TYPE loom_prompt_tokens_total counter
@@ -162,6 +176,7 @@ loom_memory_pressure_stage {}
             systemone.value_at_quantile(0.99),
             spill.value_at_quantile(0.99),
             handoff.value_at_quantile(0.99),
+            canonicalize.value_at_quantile(0.99),
             self.kv_cache_hit_ratio(),
             self.prompt_tokens.load(Ordering::Relaxed),
             self.cached_tokens.load(Ordering::Relaxed),

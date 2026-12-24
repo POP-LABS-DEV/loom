@@ -49,6 +49,28 @@ pub struct Config {
     pub supervisor: SupervisorConfig,
     #[serde(default)]
     pub group: Vec<GroupConfig>,
+    #[serde(default)]
+    pub canonicalize: CanonicalizeConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CanonicalizeConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub pin_timestamps: bool,
+    #[serde(default = "default_true")]
+    pub sort_tool_keys: bool,
+}
+
+impl Default for CanonicalizeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pin_timestamps: true,
+            sort_tool_keys: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

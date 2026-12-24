@@ -1,20 +1,33 @@
 use blake3::Hasher;
 use loom_core::{PREFIX_CHUNK_BYTES, PrefixKey};
 
-/// Hash `system` and `messages` into 256-byte BLAKE3 chunks.
+/// Hash `system`, `tools`, and `messages` into 256-byte BLAKE3 chunks.
 ///
-/// Parts are concatenated with a `0xff` separator so a system/messages split
-/// cannot collide with a different split of the same bytes.
+/// Parts are concatenated with a `0xff` separator so a split cannot collide
+/// with a different split of the same bytes.
 pub fn fingerprint(system: Option<&[u8]>, messages: Option<&[u8]>) -> PrefixKey {
+    fingerprint_with_tools(system, None, messages)
+}
+
+/// Hash the canonicalized prefix, including tool schemas when present.
+pub fn fingerprint_with_tools(
+    system: Option<&[u8]>,
+    tools: Option<&[u8]>,
+    messages: Option<&[u8]>,
+) -> PrefixKey {
     let mut buf = Vec::new();
     if let Some(system) = system {
         buf.extend_from_slice(system);
     }
     buf.push(0xff);
+    if let Some(tools) = tools {
+        buf.extend_from_slice(tools);
+    }
+    buf.push(0xff);
     if let Some(messages) = messages {
         buf.extend_from_slice(messages);
     }
-    if buf.len() == 1 && system.is_none() && messages.is_none() {
+    if buf.len() == 2 && system.is_none() && tools.is_none() && messages.is_none() {
         return PrefixKey::default();
     }
 
@@ -60,5 +73,28 @@ mod tests {
         let a = fingerprint(Some(br#""coding""#), Some(messages));
         let b = fingerprint(Some(br#""title""#), Some(messages));
         assert_eq!(a.lcp(&b), 0);
+    }
+
+    #[test]
+    fn canonical_tools_share_a_prefix() {
+        let a = br#"{"system":"Now 2026-12-23T21:00:00Z","tools":[{"type":"function","function":{"name":"read"}}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let b = br#"{"system":"Now 2026-12-23T22:11:12Z","tools":[{"function":{"name":"read"},"type":"function"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut ca = bytes::BytesMut::new();
+        let mut cb = bytes::BytesMut::new();
+        loom_wire::canonicalize(a, loom_wire::CanonicalizeOpts::default(), &mut ca).unwrap();
+        loom_wire::canonicalize(b, loom_wire::CanonicalizeOpts::default(), &mut cb).unwrap();
+        let sa = loom_wire::scan_request(&ca).unwrap();
+        let sb = loom_wire::scan_request(&cb).unwrap();
+        let ka = fingerprint_with_tools(
+            sa.system.map(|span| span.slice(&ca)),
+            sa.tools.map(|span| span.slice(&ca)),
+            sa.messages.map(|span| span.slice(&ca)),
+        );
+        let kb = fingerprint_with_tools(
+            sb.system.map(|span| span.slice(&cb)),
+            sb.tools.map(|span| span.slice(&cb)),
+            sb.messages.map(|span| span.slice(&cb)),
+        );
+        assert_eq!(ka, kb);
     }
 }

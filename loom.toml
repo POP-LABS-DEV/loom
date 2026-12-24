@@ -22,6 +22,11 @@ handoff_drain_ms = 500
 battery_defer_p2_ms = 30000
 ac_spill_p2_to_fallback = true
 
+[canonicalize]
+enabled = true
+pin_timestamps = true
+sort_tool_keys = true
+
 [radix]
 primary_token_threshold = 8192
 ephemeral_max_tokens = 256
