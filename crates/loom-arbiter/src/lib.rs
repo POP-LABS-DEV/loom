@@ -127,6 +127,12 @@ impl NpuLeaseManager {
     }
 
     fn conflict_decision(&self, req: &LeaseRequest, inner: &Inner) -> LeaseDecision {
+        // A leftover owner with no in-flight lease is idle. P1 and P2 can take
+        // the NPU without waiting for flm_idle_unload_s; acquire() performs the
+        // owner handoff.
+        if inner.inflight == 0 {
+            return LeaseDecision::Grant;
+        }
         let ac = self.on_ac();
         match req.priority {
             NpuPriority::Realtime | NpuPriority::Interactive => {
@@ -411,6 +417,53 @@ pub fn device_refcount_hint(device_path: Option<&str>) -> Option<u32> {
     Some(count_device_openers(path))
 }
 
+fn opener_holds_loom_context(pid: &str, self_pid: &str) -> bool {
+    process_is_flm(pid) || is_descendant_of(pid, self_pid)
+}
+
+fn process_is_flm(pid: &str) -> bool {
+    if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm"))
+        && comm.trim() == "flm"
+    {
+        return true;
+    }
+    let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let argv0 = cmd.split(|byte| *byte == 0).next().unwrap_or(&[]);
+    let Ok(argv0) = std::str::from_utf8(argv0) else {
+        return false;
+    };
+    argv0 == "flm" || argv0.ends_with("/flm")
+}
+
+fn is_descendant_of(pid: &str, ancestor: &str) -> bool {
+    let mut current = pid.to_string();
+    for _ in 0..32 {
+        let Some(ppid) = read_ppid(&current) else {
+            return false;
+        };
+        if ppid == ancestor {
+            return true;
+        }
+        if ppid == "0" || ppid == "1" || ppid == current {
+            return false;
+        }
+        current = ppid;
+    }
+    false
+}
+
+fn read_ppid(pid: &str) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
 fn count_device_openers(device_path: &str) -> u32 {
     let Ok(proc) = fs::read_dir("/proc") else {
         return 0;
@@ -429,6 +482,12 @@ fn count_device_openers(device_path: &str) -> u32 {
         // model is unloaded. Those leftover fds are not an exclusive xclbin
         // owner; another process such as flm can still load.
         if pid == self_pid {
+            continue;
+        }
+        // Unmanaged openers such as voxtype can keep accel0 open without
+        // holding a loom xclbin context. Only loomd descendants and flm
+        // should block idle release or owner handoff.
+        if !opener_holds_loom_context(pid, &self_pid) {
             continue;
         }
         let fd_dir = entry.path().join("fd");
@@ -616,5 +675,159 @@ mod tests {
             .await;
         assert_eq!(decision, LeaseDecision::Grant);
         mgr.release_id(held.id()).await;
+    }
+
+    #[tokio::test]
+    async fn background_grants_when_foreign_owner_is_idle() {
+        let dir = std::env::temp_dir().join(format!("loom-idle-p2-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let power = dir.join("online");
+        fs::write(&power, "1\n").unwrap();
+        let mgr = NpuLeaseManager::new(cfg(power.to_str().unwrap()));
+        let held = mgr
+            .acquire(LeaseRequest {
+                owner: "ggml-xdna".into(),
+                priority: NpuPriority::Interactive,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        mgr.release_id(held.id()).await;
+        let decision = mgr
+            .decide(&LeaseRequest {
+                owner: "flm".into(),
+                priority: NpuPriority::Background,
+                fallback_worker: Some("gpu-fallback".into()),
+            })
+            .await;
+        assert_eq!(decision, LeaseDecision::Grant);
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.owner.as_deref(), Some("ggml-xdna"));
+        assert_eq!(snap.inflight, 0);
+    }
+
+    #[tokio::test]
+    async fn idle_unload_clears_owner_despite_unmanaged_opener() {
+        let dir = std::env::temp_dir().join(format!("loom-idle-fd-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let power = dir.join("online");
+        fs::write(&power, "1\n").unwrap();
+        let device = dir.join("accel");
+        fs::write(&device, "").unwrap();
+        let opener = UnmanagedOpener::spawn(&device);
+        let mut config = cfg(power.to_str().unwrap());
+        config.device_path = Some(device.to_string_lossy().into_owned());
+        config.flm_idle_unload_s = Some(0);
+        let mgr = NpuLeaseManager::new(config);
+        let held = mgr
+            .acquire(LeaseRequest {
+                owner: "ggml-xdna".into(),
+                priority: NpuPriority::Interactive,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        mgr.release_id(held.id()).await;
+        mgr.idle_unload_if_due().await;
+        assert_eq!(mgr.snapshot().await.owner, None);
+        drop(opener);
+    }
+
+    #[tokio::test]
+    async fn handoff_succeeds_despite_unmanaged_opener() {
+        let dir = std::env::temp_dir().join(format!("loom-handoff-fd-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let power = dir.join("online");
+        fs::write(&power, "1\n").unwrap();
+        let device = dir.join("accel");
+        fs::write(&device, "").unwrap();
+        let opener = UnmanagedOpener::spawn(&device);
+        let mut config = cfg(power.to_str().unwrap());
+        config.device_path = Some(device.to_string_lossy().into_owned());
+        let mgr = NpuLeaseManager::new(config);
+        let first = mgr
+            .acquire(LeaseRequest {
+                owner: "ggml-xdna".into(),
+                priority: NpuPriority::Interactive,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        mgr.release_id(first.id()).await;
+        let second = mgr
+            .acquire(LeaseRequest {
+                owner: "flm".into(),
+                priority: NpuPriority::Background,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mgr.snapshot().await.owner.as_deref(), Some("flm"));
+        mgr.release_id(second.id()).await;
+        drop(opener);
+    }
+
+    struct UnmanagedOpener {
+        pid: u32,
+    }
+
+    impl UnmanagedOpener {
+        fn spawn(path: &std::path::Path) -> Self {
+            let pidfile = path.with_extension("pid");
+            let _ = fs::remove_file(&pidfile);
+            let status = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(
+                    r#"
+import os, sys, time
+path, pidfile = sys.argv[1], sys.argv[2]
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+if os.fork() > 0:
+    os._exit(0)
+fd = os.open(path, os.O_RDONLY)
+open(pidfile, "w").write(str(os.getpid()))
+time.sleep(60)
+os.close(fd)
+"#,
+                )
+                .arg(path)
+                .arg(&pidfile)
+                .status()
+                .expect("spawn unmanaged opener");
+            assert!(status.success(), "unmanaged opener launcher failed");
+            let started = std::time::Instant::now();
+            let pid = loop {
+                if let Ok(text) = fs::read_to_string(&pidfile)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                if started.elapsed() > Duration::from_secs(2) {
+                    panic!("unmanaged opener did not publish pid");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            Self { pid }
+        }
+
+        fn stop(&mut self) {
+            if self.pid == 0 {
+                return;
+            }
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &self.pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            self.pid = 0;
+        }
+    }
+
+    impl Drop for UnmanagedOpener {
+        fn drop(&mut self) {
+            self.stop();
+        }
     }
 }
