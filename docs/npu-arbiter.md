@@ -58,4 +58,4 @@ fallback_worker = "gpu-systemone-fallback"
 respect_priority_header = true   # Uses X-Loom-Priority: realtime|interactive|background
 ```
 
-The `npu-systemone` worker is `flm_systemone_http` at `http://127.0.0.1:52625` with `xclbin_owner = "flm"`. The fallback worker is `systemone_http`. On this laptop that fallback is `gpu-kev` on `8086`. `mammoth-1` is a separate GPU decision worker on `8083`. See [systemone.md](systemone.md).
+The `npu-systemone` worker is `flm_systemone_http` at `http://127.0.0.1:52625` with `xclbin_owner = "flm"`. The fallback worker is `systemone_http`. On this laptop that fallback is `gpu-kev` on `8086`, and that worker stays `loadable = false` until kev is enabled. A busy NPU therefore selects the configured fallback and then refuses the load. `mammoth-1` is a separate GPU decision worker on `8083`. See [systemone.md](systemone.md).
