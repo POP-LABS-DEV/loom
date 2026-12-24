@@ -132,7 +132,7 @@ A `local_spec_ffi` worker reads `target_model`, `draft_model`, `target_device`, 
 
 The loom source spec itself does not define `[memory_guard]`. The table above is recorded here so the sibling contract is visible from this repo.
 
-M5 and M6 add these optional tables. They stay absent from the live M1–M4 `loom.toml` until those milestones start. `auto` and `auto-code` are catalog aliases, not hardcoded daemon routes. Live `/v1/systemone` classify is signed off. `cloud_worker` stays empty, cloud tests use a mock, and `daily_budget_usd` stays `0`. Remote spill uses configured `remote_http` workers and `[power].spill_workers`. An empty list stays local. M7 batch stays disabled with `credit_budget = 0`. Sentinel is unimplemented, so scrub starts from a local fixture policy. See [spec.md](spec.md).
+M5 tables are live in `loom.toml`. M6 tables stay absent until that milestone starts. `auto` and `auto-code` are catalog aliases, not hardcoded daemon routes. Live `/v1/systemone` classify is signed off. `cloud_worker` stays empty, cloud tests use a mock, and `daily_budget_usd` stays `0`. Remote spill uses configured `remote_http` workers and `[power].spill_workers`. An empty list stays local. M7 batch stays disabled with `credit_budget = 0`. Sentinel is unimplemented, so scrub starts from a local fixture policy. See [spec.md](spec.md).
 
 ```toml
 [canonicalize]
