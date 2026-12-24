@@ -19,7 +19,7 @@ use loom_radix::{AssignRequest, SlotPlan, SlotScheduler, SpillSettings, estimate
 use loom_spec::SpecWorker;
 use loom_wire::{
     CanonicalizeOpts, SlabPool, SseScanner, canonicalize, plan_splice, scan_request,
-    system_prompt_bytes,
+    system_prompt_decoded,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -426,7 +426,7 @@ impl Proxy {
         if let Some(dir) = worker.save_path(config.spill.as_ref()) {
             let _ = std::fs::create_dir_all(dir);
         }
-        let prewarm_system = system_prompt_bytes(body, scan).map(|bytes| bytes.to_vec());
+        let prewarm_system = system_prompt_decoded(body, scan);
         for _ in 0..6 {
             let plan = {
                 let mut map = self.schedulers.lock().expect("schedulers");
@@ -464,6 +464,13 @@ impl Proxy {
                         sched.mark_spilled(victim, filename, now_ns());
                     }
                 }
+                SlotPlan::Evict { victim } => {
+                    let _ = erase_slot(&self.client, worker, victim.0).await;
+                    let mut map = self.schedulers.lock().expect("schedulers");
+                    if let Some(sched) = map.get_mut(&worker.id) {
+                        sched.mark_free(victim);
+                    }
+                }
                 SlotPlan::Restore { slot, filename } => {
                     let missing = worker
                         .save_path(config.spill.as_ref())
@@ -490,9 +497,11 @@ impl Proxy {
                                     slot,
                                     &filename,
                                     decision.slot_class.unwrap_or(SlotClass::Primary),
+                                    session.as_deref(),
                                     now_ns(),
                                 );
                             }
+                            return Ok(slot.0);
                         }
                         Err(err) => {
                             warn!(%err, filename, "spill restore failed; dropping checkpoint");

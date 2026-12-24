@@ -4,7 +4,7 @@ use crate::proxy::Proxy;
 use loom_backend::{erase_slot, post_path, save_slot};
 use loom_core::{Config, SlotClass, SlotId};
 use loom_radix::{estimate_tokens, fingerprint};
-use loom_wire::{CanonicalizeOpts, canonicalize, scan_request, system_prompt_bytes};
+use loom_wire::{CanonicalizeOpts, canonicalize, scan_request, system_prompt_decoded};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,8 +76,7 @@ pub async fn run_prewarm(proxy: &Proxy, repo: &Path) -> Result<PrewarmResult, St
     let raw = serde_json::to_vec(&pinned).map_err(|err| err.to_string())?;
     let bytes = canonicalize_body(proxy, &config, &raw);
     let scan = scan_request(&bytes).map_err(|err| err.to_string())?;
-    let system = system_prompt_bytes(&bytes, &scan)
-        .map(|bytes| bytes.to_vec())
+    let system = system_prompt_decoded(&bytes, &scan)
         .ok_or_else(|| "prewarm body has no system prompt".to_string())?;
     let key = fingerprint(Some(&system), None);
     let est = estimate_tokens(Some(&system), scan.messages.map(|span| span.slice(&bytes)));

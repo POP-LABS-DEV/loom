@@ -164,6 +164,87 @@ async fn prewarm_writes_repo_snapshot_and_cold_session_restores() {
 }
 
 #[tokio::test]
+async fn prewarm_restore_evicts_short_occupied_primary_slots() {
+    let spill_dir =
+        std::env::temp_dir().join(format!("loom-m5-prewarm-busy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let slots = spawn_slot_mock(spill_dir.clone()).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let repo = write_fixture_repo("busy");
+    let ac = spill_dir.join("ac-online");
+    std::fs::write(&ac, "1\n").unwrap();
+    let cfg = prewarm_config(loom_addr, metrics_addr, slots, &spill_dir, &ac, true);
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    for session in ["occupy-a", "occupy-b"] {
+        let body = format!(
+            r#"{{"model":"gemma","max_tokens":8,"messages":[{{"role":"user","content":"{session}"}}]}}"#
+        );
+        let resp = http_post_headers(
+            loom_addr,
+            "/v1/chat/completions",
+            &body,
+            &format!("X-Loom-Session: {session}\r\n"),
+        )
+        .await;
+        assert!(resp.contains("200"), "{session} {resp}");
+    }
+    let occupied = http_get(loom_addr, "/v1/admin/slots").await;
+    assert!(
+        occupied.contains("slot=0 class=Primary occupied=true")
+            && occupied.contains("slot=1 class=Primary occupied=true"),
+        "{occupied}"
+    );
+
+    let warmed = http_post(
+        loom_addr,
+        "/v1/admin/prewarm",
+        &format!(r#"{{"repo":"{}"}}"#, repo.display()),
+    )
+    .await;
+    assert!(warmed.contains("200"), "{warmed}");
+    let filename = warmed
+        .split("\"filename\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_string();
+    let prompt = fixture_prompt(&repo);
+    let restore = http_post_headers(
+        loom_addr,
+        "/v1/chat/completions",
+        &format!(
+            r#"{{"model":"gemma","max_tokens":8,"messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"continue"}}]}}"#,
+            prompt
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('–', "\\u2013")
+        ),
+        "X-Loom-Session: cold-repo\r\n",
+    )
+    .await;
+    assert!(restore.contains("200"), "{restore}");
+    let listed = http_get(loom_addr, "/v1/admin/slots").await;
+    assert!(
+        !listed.contains(&format!("spilled {filename}")),
+        "occupied short slots should still restore the snapshot: {listed}"
+    );
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
 async fn prewarm_refuses_battery_and_memguard_stage2() {
     let spill_dir =
         std::env::temp_dir().join(format!("loom-m5-prewarm-deny-{}", std::process::id()));

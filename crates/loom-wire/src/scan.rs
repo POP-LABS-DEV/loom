@@ -130,6 +130,87 @@ pub fn system_prompt_bytes<'a>(body: &'a [u8], scan: &Scan) -> Option<&'a [u8]> 
         .and_then(|span| first_system_content(span.slice(body)))
 }
 
+/// Decode a JSON string so prewarm matching ignores encoder differences.
+///
+/// `serde_json` emits UTF-8 while some clients emit `\uXXXX`. The returned
+/// bytes are the logical prompt text.
+pub fn system_prompt_decoded(body: &[u8], scan: &Scan) -> Option<Vec<u8>> {
+    system_prompt_bytes(body, scan).map(decode_json_string)
+}
+
+/// Unescape a JSON string body. Invalid escapes are kept literally.
+pub fn decode_json_string(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&esc) = raw.get(i) else {
+            out.push(b'\\');
+            break;
+        };
+        match esc {
+            b'"' | b'\\' | b'/' => out.push(esc),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                if let Some((ch, consumed)) = parse_json_unicode(raw, i + 1) {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    i += consumed;
+                } else {
+                    out.extend_from_slice(b"\\u");
+                }
+            }
+            other => {
+                out.push(b'\\');
+                out.push(other);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_json_unicode(raw: &[u8], start: usize) -> Option<(char, usize)> {
+    let unit = parse_hex4(raw.get(start..start + 4)?)?;
+    if (0xD800..=0xDBFF).contains(&unit) {
+        if raw.get(start + 4) == Some(&b'\\') && raw.get(start + 5) == Some(&b'u') {
+            let low = parse_hex4(raw.get(start + 6..start + 10)?)?;
+            if (0xDC00..=0xDFFF).contains(&low) {
+                let cp = 0x10000 + (((unit - 0xD800) << 10) + (low - 0xDC00)) as u32;
+                return char::from_u32(cp).map(|ch| (ch, 10));
+            }
+        }
+        return None;
+    }
+    char::from_u32(unit as u32).map(|ch| (ch, 4))
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut value = 0u16;
+    for byte in bytes {
+        value = value.checked_mul(16)?;
+        value = value.checked_add(match byte {
+            b'0'..=b'9' => u16::from(byte - b'0'),
+            b'a'..=b'f' => u16::from(byte - b'a' + 10),
+            b'A'..=b'F' => u16::from(byte - b'A' + 10),
+            _ => return None,
+        })?;
+    }
+    Some(value)
+}
+
 fn unquote(raw: &[u8]) -> &[u8] {
     if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
         &raw[1..raw.len() - 1]
@@ -445,6 +526,22 @@ mod tests {
         assert_eq!(
             system_prompt_bytes(nested, &scan),
             Some(&b"repo-prefix"[..])
+        );
+    }
+
+    #[test]
+    fn decoded_system_prompts_ignore_unicode_escapes() {
+        let utf8 = "{\"system\":\"repo – prefix\",\"messages\":[]}".as_bytes();
+        let escaped = br#"{"messages":[{"role":"system","content":"repo \u2013 prefix"}]}"#;
+        let utf8_scan = scan_request(utf8).unwrap();
+        let escaped_scan = scan_request(escaped).unwrap();
+        assert_eq!(
+            system_prompt_decoded(utf8, &utf8_scan),
+            system_prompt_decoded(escaped, &escaped_scan)
+        );
+        assert_eq!(
+            system_prompt_decoded(utf8, &utf8_scan).as_deref(),
+            Some("repo – prefix".as_bytes())
         );
     }
 }

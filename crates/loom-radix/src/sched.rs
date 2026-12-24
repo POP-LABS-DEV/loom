@@ -44,6 +44,9 @@ pub enum SlotPlan {
         slot: SlotId,
         filename: String,
     },
+    Evict {
+        victim: SlotId,
+    },
 }
 
 /// A prefix whose KV cache lives in a checkpoint file.
@@ -144,7 +147,7 @@ impl SlotScheduler {
                     .unwrap_or_default();
                 (slot, key, class, est_tokens)
             }
-            SlotPlan::Spill { .. } | SlotPlan::Restore { .. } => {
+            SlotPlan::Spill { .. } | SlotPlan::Restore { .. } | SlotPlan::Evict { .. } => {
                 unreachable!("assign() is only used with spill disabled")
             }
         }
@@ -218,6 +221,9 @@ impl SlotScheduler {
                     filename: self.victim_filename(victim),
                 };
             }
+            if let Some(victim) = self.lru_occupied(class) {
+                return SlotPlan::Evict { victim };
+            }
         }
 
         if class == SlotClass::Primary
@@ -270,6 +276,7 @@ impl SlotScheduler {
         slot: SlotId,
         filename: &str,
         class: SlotClass,
+        session: Option<&str>,
         now_ns: u64,
     ) -> Option<SpilledSession> {
         let idx = self
@@ -282,7 +289,7 @@ impl SlotScheduler {
             spilled.key.clone(),
             class,
             spilled.est_tokens,
-            spilled.session.as_deref(),
+            session.or(spilled.session.as_deref()),
             now_ns,
         );
         if let Some(state) = self.slot_mut(slot) {
@@ -315,7 +322,9 @@ impl SlotScheduler {
     }
 
     pub fn idle_slot(&self, class: SlotClass) -> SlotId {
-        self.free_slot(class).unwrap_or(SlotId(0))
+        self.free_slot(class)
+            .or_else(|| self.lru_occupied(class))
+            .unwrap_or(SlotId(0))
     }
 
     pub fn register_prewarm(
@@ -355,16 +364,21 @@ impl SlotScheduler {
     }
 
     fn find_spilled(&self, session: Option<&str>, key: &PrefixKey) -> Option<&SpilledSession> {
-        if let Some(session) = session {
-            return self
+        if let Some(session) = session
+            && let Some(found) = self
                 .spilled
                 .iter()
-                .find(|item| item.session.as_deref() == Some(session));
+                .find(|item| item.session.as_deref() == Some(session))
+        {
+            return Some(found);
         }
         if key.is_empty() {
             return None;
         }
         self.spilled.iter().find(|item| {
+            if item.session.is_some() && item.session.as_deref() != session {
+                return false;
+            }
             let lcp = key.lcp(&item.key);
             lcp > 0 && lcp + 1 >= item.key.chunks.len()
         })
@@ -376,6 +390,16 @@ impl SlotScheduler {
             .copied()
             .find(|id| self.slot(SlotId(*id)).is_some_and(|slot| !slot.occupied))
             .map(SlotId)
+    }
+
+    fn lru_occupied(&self, class: SlotClass) -> Option<SlotId> {
+        self.pool(class)
+            .iter()
+            .copied()
+            .filter_map(|id| self.slot(SlotId(id)))
+            .filter(|slot| slot.occupied)
+            .min_by_key(|slot| slot.last_used_ns)
+            .map(|slot| slot.slot_id)
     }
 
     fn spill_victim(&self, class: SlotClass, spill: Option<&SpillSettings>) -> Option<SlotId> {
@@ -911,6 +935,77 @@ mod tests {
         assert!(
             matches!(plan, SlotPlan::Restore { ref filename, .. } if filename == "repo-abcd.bin"),
             "matching cold session should restore prewarm, got {plan:?}"
+        );
+    }
+
+    #[test]
+    fn prewarm_restore_evicts_short_occupied_slots() {
+        let mut sched = sched();
+        let occupy = |sched: &mut SlotScheduler, session: &str, now: u64| {
+            let plan = sched.plan(
+                req(
+                    b"\"short\"",
+                    format!("[{{\"role\":\"user\",\"content\":\"{session}\"}}]").as_bytes(),
+                    Some(8),
+                    Some(session),
+                    None,
+                    now,
+                ),
+                Some(&SpillSettings {
+                    min_tokens_to_spill: 8192,
+                }),
+            );
+            assert!(
+                matches!(plan, SlotPlan::Assigned { .. }),
+                "short chat should assign, got {plan:?}"
+            );
+        };
+        occupy(&mut sched, "a", 1);
+        occupy(&mut sched, "b", 2);
+        let prompt = b"AGENTS.md\nrepo rules";
+        sched.register_prewarm(
+            fingerprint(Some(prompt), None),
+            "repo-abcd.bin".to_string(),
+            32,
+            3,
+        );
+        let mut request = req(
+            b"\"other\"",
+            br#"[{"role":"system","content":"AGENTS.md\nrepo rules"},{"role":"user","content":"hi"}]"#,
+            Some(16),
+            Some("cold"),
+            None,
+            4,
+        );
+        request.prewarm_system = Some(prompt);
+        let plan = sched.plan(
+            request,
+            Some(&SpillSettings {
+                min_tokens_to_spill: 8192,
+            }),
+        );
+        let SlotPlan::Evict { victim } = plan else {
+            panic!("occupied short slots should evict before prewarm restore, got {plan:?}");
+        };
+        sched.mark_free(victim);
+        let mut request = req(
+            b"\"other\"",
+            br#"[{"role":"system","content":"AGENTS.md\nrepo rules"},{"role":"user","content":"hi"}]"#,
+            Some(16),
+            Some("cold"),
+            None,
+            5,
+        );
+        request.prewarm_system = Some(prompt);
+        let restore = sched.plan(
+            request,
+            Some(&SpillSettings {
+                min_tokens_to_spill: 8192,
+            }),
+        );
+        assert!(
+            matches!(restore, SlotPlan::Restore { ref filename, .. } if filename == "repo-abcd.bin"),
+            "matching cold session should restore after eviction, got {restore:?}"
         );
     }
 }
