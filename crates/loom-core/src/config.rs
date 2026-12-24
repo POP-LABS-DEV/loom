@@ -1103,13 +1103,6 @@ fn expand_opt(value: &mut Option<String>) {
 }
 
 /// Parse sizes such as `16 GiB`, `512MiB`, or a raw byte count.
-fn command_flag_u32(command: &[String], flag: &str) -> Option<u32> {
-    command
-        .windows(2)
-        .find(|pair| pair[0] == flag)
-        .and_then(|pair| pair[1].parse().ok())
-}
-
 pub fn parse_byte_size(text: &str) -> Result<u64, ConfigError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1136,6 +1129,13 @@ pub fn parse_byte_size(text: &str) -> Result<u64, ConfigError> {
         }
     };
     Ok((value * multiplier) as u64)
+}
+
+fn command_flag_u32(command: &[String], flag: &str) -> Option<u32> {
+    command
+        .windows(2)
+        .find(|pair| pair[0] == flag)
+        .and_then(|pair| pair[1].parse().ok())
 }
 
 fn default_listen_tcp() -> String {

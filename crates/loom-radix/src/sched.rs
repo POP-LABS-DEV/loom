@@ -327,6 +327,14 @@ impl SlotScheduler {
             .unwrap_or(SlotId(0))
     }
 
+    pub fn primary_occupied(&self) -> Vec<SlotId> {
+        self.slots
+            .iter()
+            .filter(|slot| slot.occupied && self.primary.contains(&slot.slot_id.0))
+            .map(|slot| slot.slot_id)
+            .collect()
+    }
+
     pub fn register_prewarm(
         &mut self,
         key: PrefixKey,
@@ -353,14 +361,6 @@ impl SlotScheduler {
         self.spilled
             .iter()
             .find(|item| item.session.is_none() && item.key == key)
-    }
-
-    pub fn primary_occupied(&self) -> Vec<SlotId> {
-        self.slots
-            .iter()
-            .filter(|slot| slot.occupied && self.primary.contains(&slot.slot_id.0))
-            .map(|slot| slot.slot_id)
-            .collect()
     }
 
     fn find_spilled(&self, session: Option<&str>, key: &PrefixKey) -> Option<&SpilledSession> {

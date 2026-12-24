@@ -253,7 +253,6 @@ impl Proxy {
             Ok(worker) => worker.clone(),
             Err(err) => return text_response(StatusCode::BAD_GATEWAY, err.to_string()),
         };
-
         let mut lease = None;
         if worker.needs_npu()
             && let Some(arbiter) = self.arbiter.as_ref()
