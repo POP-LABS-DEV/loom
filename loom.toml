@@ -181,6 +181,45 @@ command = [
   "-c", "32768", "-b", "8192", "-ub", "8192",
 ]
 
+# Rerank and audio
+[[worker]]
+id = "gpu-rerank"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8087"
+models = ["jina-reranker-v1-tiny-en"]
+aliases = ["rerank", "reranker"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8087",
+  "-m", "$HOME/Models/LLMs/jina-reranker-v1-tiny-en/ggml-model-f16.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "--rerank",
+  "-c", "8192", "-b", "2048", "-ub", "512",
+]
+
+[[worker]]
+id = "gpu-asr"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8088"
+models = ["qwen3-asr-0.6b"]
+aliases = ["asr", "whisper", "transcribe"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8088",
+  "-m", "$HOME/Models/LLMs/qwen3-asr-0.6b/Qwen3-ASR-0.6B-Q8_0.gguf",
+  "--mmproj", "$HOME/Models/LLMs/qwen3-asr-0.6b/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "-c", "8192", "-b", "2048", "-ub", "512",
+]
+
 # SystemOne: NPU primary, then GPU decision models.
 # These workers answer POST /v1/systemone. They are not chat models.
 [[worker]]
@@ -288,6 +327,16 @@ fallback_worker = "gpu-kev"
 name = "embeddings"
 match_path = "/v1/embeddings"
 target_worker = "gpu-embed-8b"
+
+[[route]]
+name = "rerank"
+match_path = "/v1/rerank"
+target_worker = "gpu-rerank"
+
+[[route]]
+name = "audio-transcriptions"
+match_path = "/v1/audio/transcriptions"
+target_worker = "gpu-asr"
 
 [[route]]
 name = "eco-subagent"
