@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Lab stub for file-golem: background POST /v1/systemone through loom."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+DEFAULT_URL = os.environ.get("LOOM_URL", "http://127.0.0.1:8080")
+
+
+def body() -> dict:
+    # Live flm /v1/systemone wants `state` plus a questions dict. The file-golem
+    # spec still shows `input` and a questions list; this stub speaks the live wire.
+    return {
+        "model": "d1-omni:2b",
+        "state": (
+            "Filename: scan_20261217.pdf\n"
+            "MIME: application/pdf\n"
+            "Extracted snippet: Invoice 4419, amount due 128.40, vendor Northwind."
+        ),
+        "questions": {
+            "destination": {
+                "type": "choice",
+                "instructions": "Pick the destination folder for this file",
+                "criteria": {
+                    "receipts_finance": "Receipts, invoices, bank statements, tax forms, bills",
+                    "academic_papers": "Research papers, arXiv PDFs, datasheets, manuals",
+                    "engineering_assets": "Schematics, PCB layouts, 3D models, diagrams",
+                    "personal_admin": "IDs, travel itineraries, tickets, medical, insurance",
+                    "dev_screenshots": "Terminal error logs, stack traces, profiler graphs",
+                    "media_memes": "Photos, wallpapers, memes, casual images",
+                    "installers_ephemeral": "AppImages, tarballs, packages, installers",
+                    "unknown": "Unclear or does not fit any category",
+                },
+            },
+            "is_sensitive": {
+                "type": "noul",
+                "instructions": (
+                    "Does this file contain passwords, private keys, API tokens, "
+                    "tax IDs, or financial credentials?"
+                ),
+            },
+            "is_ephemeral": {
+                "type": "noul",
+                "instructions": (
+                    "Is this a temporary download, installer, or throwaway screenshot "
+                    "unlikely to be needed in 30 days?"
+                ),
+            },
+        },
+    }
+
+
+def post(url: str, timeout: float) -> tuple[int, dict[str, str], bytes, float]:
+    payload = json.dumps(body()).encode()
+    req = urllib.request.Request(
+        url.rstrip("/") + "/v1/systemone",
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Loom-Priority": "background",
+            "X-Loom-Client": "file-golem",
+        },
+    )
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            elapsed = time.perf_counter() - started
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, headers, resp.read(), elapsed
+    except urllib.error.HTTPError as err:
+        elapsed = time.perf_counter() - started
+        headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+        return err.code, headers, err.read(), elapsed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default=DEFAULT_URL, help="loom base URL")
+    parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--repeat", type=int, default=1)
+    args = parser.parse_args()
+
+    worst = 0
+    for i in range(args.repeat):
+        status, headers, raw, elapsed = post(args.url, args.timeout)
+        device = headers.get("x-loom-device", "")
+        fallback = headers.get("x-loom-fallback-reason", "")
+        print(
+            json.dumps(
+                {
+                    "client": "file-golem",
+                    "n": i + 1,
+                    "status": status,
+                    "device": device,
+                    "fallback": fallback,
+                    "elapsed_ms": round(elapsed * 1000, 1),
+                    "body": raw.decode("utf-8", "replace")[:400],
+                }
+            )
+        )
+        if status not in (200, 503):
+            worst = 1
+    return worst
+
+
+if __name__ == "__main__":
+    sys.exit(main())
