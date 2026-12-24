@@ -37,6 +37,13 @@ ac_only = true
 idle_only = true
 checkpoint_prefix = "repo-"
 
+[autorouter]
+enabled = true
+aliases = ["auto", "auto-code"]
+trivial_worker = "gpu-primary"
+standard_worker = "gpu-primary"
+cloud_worker = ""
+
 [radix]
 primary_token_threshold = 8192
 ephemeral_max_tokens = 256
@@ -84,7 +91,7 @@ primary_slots = [0, 1]
 ephemeral_slots = [2, 3]
 slot_save_path = "/run/loom/slots"
 models = ["gemma-4-31b-heretic"]
-aliases = ["gemma", "general", "social", "uncensored"]
+aliases = ["gemma", "general", "social", "uncensored", "auto", "auto-code"]
 group = "local-llm"
 ttl_s = 1800
 health_path = "/health"

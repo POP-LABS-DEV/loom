@@ -15,6 +15,7 @@ pub struct Metrics {
     systemone_us: Mutex<Histogram<u64>>,
     spill_restore_ms: Mutex<Histogram<u64>>,
     prewarm_restore_ms: Mutex<Histogram<u64>>,
+    autorouter_ms: Mutex<Histogram<u64>>,
     npu_handoff_ms: Mutex<Histogram<u64>>,
     canonicalize_us: Mutex<Histogram<u64>>,
     prompt_tokens: AtomicU64,
@@ -34,6 +35,7 @@ impl Metrics {
             systemone_us: Mutex::new(Histogram::new(3).expect("systemone histogram")),
             spill_restore_ms: Mutex::new(Histogram::new(3).expect("spill histogram")),
             prewarm_restore_ms: Mutex::new(Histogram::new(3).expect("prewarm histogram")),
+            autorouter_ms: Mutex::new(Histogram::new(3).expect("autorouter histogram")),
             npu_handoff_ms: Mutex::new(Histogram::new(3).expect("handoff histogram")),
             canonicalize_us: Mutex::new(Histogram::new(3).expect("canonicalize histogram")),
             prompt_tokens: AtomicU64::new(0),
@@ -94,6 +96,15 @@ impl Metrics {
             .record(ms.max(1));
     }
 
+    pub fn record_autorouter_ms(&self, start_raw: u64) {
+        let ms = self.clock.delta(start_raw, self.clock.raw()).as_millis() as u64;
+        let _ = self
+            .autorouter_ms
+            .lock()
+            .expect("autorouter histogram")
+            .record(ms.max(1));
+    }
+
     pub fn record_canonicalize_us(&self, start_raw: u64) {
         let us = self.clock.delta(start_raw, self.clock.raw()).as_micros() as u64;
         let _ = self
@@ -141,6 +152,7 @@ impl Metrics {
         let systemone = self.systemone_us.lock().expect("systemone histogram");
         let spill = self.spill_restore_ms.lock().expect("spill histogram");
         let prewarm = self.prewarm_restore_ms.lock().expect("prewarm histogram");
+        let autorouter = self.autorouter_ms.lock().expect("autorouter histogram");
         let handoff = self.npu_handoff_ms.lock().expect("handoff histogram");
         let canonicalize = self.canonicalize_us.lock().expect("canonicalize histogram");
         format!(
@@ -165,6 +177,8 @@ systemone_route_us{{quantile=\"0.99\"}} {}
 spill_restore_ms{{quantile=\"0.99\"}} {}
 # TYPE prewarm_restore_ms summary
 prewarm_restore_ms{{quantile=\"0.99\"}} {}
+# TYPE autorouter_ms summary
+autorouter_ms{{quantile=\"0.99\"}} {}
 # TYPE npu_lease_handoff_ms summary
 npu_lease_handoff_ms{{quantile=\"0.99\"}} {}
 # TYPE canonicalize_us summary
@@ -190,6 +204,7 @@ loom_memory_pressure_stage {}
             systemone.value_at_quantile(0.99),
             spill.value_at_quantile(0.99),
             prewarm.value_at_quantile(0.99),
+            autorouter.value_at_quantile(0.99),
             handoff.value_at_quantile(0.99),
             canonicalize.value_at_quantile(0.99),
             self.kv_cache_hit_ratio(),

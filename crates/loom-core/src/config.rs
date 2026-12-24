@@ -55,6 +55,48 @@ pub struct Config {
     pub kv: KvConfig,
     #[serde(default)]
     pub prewarm: PrewarmConfig,
+    #[serde(default)]
+    pub autorouter: AutorouterConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AutorouterConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_autorouter_aliases")]
+    pub aliases: Vec<String>,
+    #[serde(default = "default_autorouter_worker")]
+    pub trivial_worker: String,
+    #[serde(default = "default_autorouter_worker")]
+    pub standard_worker: String,
+    #[serde(default)]
+    pub cloud_worker: String,
+}
+
+impl Default for AutorouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            aliases: default_autorouter_aliases(),
+            trivial_worker: default_autorouter_worker(),
+            standard_worker: default_autorouter_worker(),
+            cloud_worker: String::new(),
+        }
+    }
+}
+
+impl AutorouterConfig {
+    pub fn is_alias(&self, model: &str) -> bool {
+        self.enabled && self.aliases.iter().any(|alias| alias == model)
+    }
+}
+
+fn default_autorouter_aliases() -> Vec<String> {
+    vec!["auto".to_string(), "auto-code".to_string()]
+}
+
+fn default_autorouter_worker() -> String {
+    "gpu-primary".to_string()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -601,6 +643,17 @@ impl Config {
             self.worker(target)?;
             if let Some(fallback) = route.fallback_worker.as_deref() {
                 self.worker(fallback)?;
+            }
+        }
+        if self.autorouter.enabled {
+            if !self.autorouter.trivial_worker.is_empty() {
+                self.worker(&self.autorouter.trivial_worker)?;
+            }
+            if !self.autorouter.standard_worker.is_empty() {
+                self.worker(&self.autorouter.standard_worker)?;
+            }
+            if !self.autorouter.cloud_worker.is_empty() {
+                self.worker(&self.autorouter.cloud_worker)?;
             }
         }
         if let Some(spill) = &self.spill {
@@ -1398,6 +1451,16 @@ mod tests {
         assert_eq!(kv.pool_tokens, 32768);
         assert_eq!(kv.booked_tokens, 32768);
         assert_eq!(kv.slots, 4);
+        assert!(cfg.autorouter.is_alias("auto"));
+        assert!(cfg.autorouter.is_alias("auto-code"));
+        assert_eq!(cfg.autorouter.trivial_worker, "gpu-primary");
+        assert_eq!(cfg.autorouter.standard_worker, "gpu-primary");
+        assert!(cfg.autorouter.cloud_worker.is_empty());
+        assert_eq!(
+            cfg.worker_for_model("auto")
+                .map(|worker| worker.id.as_str()),
+            Some("gpu-primary")
+        );
     }
 
     #[test]

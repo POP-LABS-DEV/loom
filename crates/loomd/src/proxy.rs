@@ -176,7 +176,28 @@ impl Proxy {
             }
         }
 
-        if decision.systemone_classify
+        if model.is_some_and(|name| config.autorouter.is_alias(name)) {
+            let started = self.metrics.now();
+            let tier = self.classify_autorouter(&body).await;
+            self.metrics.record_autorouter_ms(started);
+            let worker_id = match tier {
+                AutorouterTier::Trivial => config.autorouter.trivial_worker.clone(),
+                AutorouterTier::High if !config.autorouter.cloud_worker.is_empty() => {
+                    config.autorouter.cloud_worker.clone()
+                }
+                AutorouterTier::Standard | AutorouterTier::High => {
+                    config.autorouter.standard_worker.clone()
+                }
+            };
+            if !worker_id.is_empty() {
+                decision.target_worker = worker_id;
+            }
+            decision.slot_class = Some(if tier == AutorouterTier::Trivial {
+                SlotClass::Ephemeral
+            } else {
+                SlotClass::Primary
+            });
+        } else if decision.systemone_classify
             && let Some(switched) = self.classify_with_systemone(&body).await
         {
             decision.target_worker = switched;
@@ -317,6 +338,12 @@ impl Proxy {
             }
         }
 
+        if model.is_some_and(|name| config.autorouter.is_alias(name))
+            && let Some(upstream_model) = worker.models.as_ref().and_then(|models| models.first())
+        {
+            upstream_body = rewrite_model(&upstream_body, upstream_model);
+        }
+
         if decision.protocol == RouteProtocol::Systemone {
             self.metrics.record_systemone_route(start);
         }
@@ -380,33 +407,55 @@ impl Proxy {
     }
 
     async fn classify_with_systemone(&self, body: &Bytes) -> Option<String> {
-        let config = self.config();
-        let worker = config.systemone_worker().ok()?;
-        let snippet = String::from_utf8_lossy(&body[..body.len().min(512)]);
-        let payload = serde_json::json!({
-            "state": snippet,
-            "questions": {
-                "route": {
-                    "type": "noul",
-                    "instructions": "trivial_subagent vs standard_code vs deep_reasoning"
-                }
-            }
-        });
-        let bytes = serde_json::to_vec(&payload).ok()?;
-        let (_status, response) =
-            post_path(&self.client, worker, "/v1/systemone", Bytes::from(bytes))
-                .await
-                .ok()?;
-        let text = String::from_utf8_lossy(&response);
-        if text.contains("trivial_subagent") {
-            self.config()
+        match self.classify_autorouter(body).await {
+            AutorouterTier::Trivial => self
+                .config()
                 .route
                 .iter()
                 .find(|route| route.systemone_classify.unwrap_or(false))
-                .and_then(|route| route.fallback_worker.clone())
-        } else {
-            None
+                .and_then(|route| route.fallback_worker.clone()),
+            AutorouterTier::Standard | AutorouterTier::High => None,
         }
+    }
+
+    async fn classify_autorouter(&self, body: &Bytes) -> AutorouterTier {
+        let config = self.config();
+        let Ok(worker) = config.systemone_worker() else {
+            return AutorouterTier::Standard;
+        };
+        let _ = self.supervisor.ensure_ready(&worker.id, None).await;
+        let state = latest_turn(body);
+        let payload = serde_json::json!({
+            "state": state,
+            "questions": {
+                "tier": {
+                    "type": "choice",
+                    "instructions": "Classify the latest user turn for local routing.",
+                    "criteria": {
+                        "trivial": "titles, commit messages, formatting, tiny subagent chores",
+                        "standard": "ordinary code edits and debugging",
+                        "high": "architecture or hard debugging"
+                    }
+                },
+                "complexity": {
+                    "type": "score",
+                    "instructions": "Score how complex the latest turn is.",
+                    "criteria": "0 is trivial formatting; 1 is architecture or hard debugging"
+                }
+            }
+        });
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return AutorouterTier::Standard;
+        };
+        let classified = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            post_path(&self.client, worker, "/v1/systemone", Bytes::from(bytes)),
+        )
+        .await;
+        let Ok(Ok((_status, response))) = classified else {
+            return AutorouterTier::Standard;
+        };
+        parse_autorouter_tier(&response)
     }
 
     async fn pin_slots(
@@ -808,6 +857,88 @@ async fn read_body(mut body: Incoming, slabs: &SlabPool) -> Result<Bytes, Backen
     let out = slab.split().freeze();
     slabs.checkin(slab);
     Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AutorouterTier {
+    Trivial,
+    Standard,
+    High,
+}
+
+fn latest_turn(body: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
+    };
+    if let Some(messages) = value
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+    {
+        for message in messages.iter().rev() {
+            if message.get("role").and_then(|role| role.as_str()) == Some("user")
+                && let Some(content) = message.get("content").and_then(|content| content.as_str())
+            {
+                return content.chars().take(512).collect();
+            }
+        }
+    }
+    String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned()
+}
+
+fn parse_autorouter_tier(response: &[u8]) -> AutorouterTier {
+    let text = String::from_utf8_lossy(response).to_ascii_lowercase();
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(response) {
+        let choice = value
+            .pointer("/answers/tier/choice")
+            .or_else(|| value.pointer("/answers/tier"))
+            .or_else(|| value.pointer("/tier"))
+            .and_then(|item| {
+                item.as_str().map(str::to_string).or_else(|| {
+                    item.get("choice")
+                        .and_then(|choice| choice.as_str())
+                        .map(str::to_string)
+                })
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let score = value
+            .pointer("/answers/complexity/score")
+            .or_else(|| value.pointer("/answers/complexity"))
+            .and_then(|item| {
+                item.as_f64()
+                    .or_else(|| item.get("score").and_then(|score| score.as_f64()))
+            });
+        if choice.contains("trivial") {
+            return AutorouterTier::Trivial;
+        }
+        if choice.contains("high") || score.is_some_and(|score| score >= 0.75) {
+            return AutorouterTier::High;
+        }
+        if choice.contains("standard") {
+            return AutorouterTier::Standard;
+        }
+    }
+    if text.contains("trivial") {
+        AutorouterTier::Trivial
+    } else if text.contains("high") {
+        AutorouterTier::High
+    } else {
+        AutorouterTier::Standard
+    }
+}
+
+fn rewrite_model(body: &Bytes, model: &str) -> Bytes {
+    let Ok(scan) = scan_request(body) else {
+        return body.clone();
+    };
+    let Some(span) = scan.model else {
+        return body.clone();
+    };
+    let mut out = Vec::with_capacity(body.len() + model.len());
+    out.extend_from_slice(&body[..span.start]);
+    out.extend_from_slice(model.as_bytes());
+    out.extend_from_slice(&body[span.end..]);
+    Bytes::from(out)
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

@@ -396,6 +396,164 @@ fn fixture_prompt(repo: &std::path::Path) -> String {
     out
 }
 
+#[tokio::test]
+async fn auto_alias_classifies_and_keeps_local_workers() {
+    let chat_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let chat = spawn_recording_mock(Arc::clone(&chat_body)).await;
+    let systemone = spawn_classify_mock().await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [autorouter]
+        enabled = true
+        aliases = ["auto", "auto-code"]
+        trivial_worker = "gpu-primary"
+        standard_worker = "gpu-primary"
+        cloud_worker = ""
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        slots_total = 4
+        primary_slots = [0, 1]
+        ephemeral_slots = [2, 3]
+        models = ["gemma"]
+        aliases = ["auto", "auto-code"]
+
+        [[worker]]
+        id = "npu-systemone"
+        kind = "flm_systemone_http"
+        endpoint = "http://{systemone}"
+
+        [[route]]
+        name = "systemone-gateway"
+        match_path = "/v1/systemone"
+        protocol = "systemone"
+        target_worker = "npu-systemone"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        slot_class = "primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let trivial = http_post(
+        loom_addr,
+        "/v1/chat/completions",
+        r#"{"model":"auto","max_tokens":16,"messages":[{"role":"user","content":"write a title"}]}"#,
+    )
+    .await;
+    assert!(trivial.contains("200"), "{trivial}");
+    let trivial_body = chat_body.lock().unwrap().clone();
+    assert!(
+        trivial_body.contains("\"model\":\"gemma\""),
+        "{trivial_body}"
+    );
+    assert!(
+        trivial_body.contains("\"id_slot\":2") || trivial_body.contains("\"id_slot\":3"),
+        "trivial auto should use an ephemeral slot: {trivial_body}"
+    );
+
+    let standard = http_post(
+        loom_addr,
+        "/v1/chat/completions",
+        r#"{"model":"auto-code","max_tokens":64,"messages":[{"role":"user","content":"fix the parser"}]}"#,
+    )
+    .await;
+    assert!(standard.contains("200"), "{standard}");
+    let standard_body = chat_body.lock().unwrap().clone();
+    assert!(
+        standard_body.contains("\"id_slot\":0") || standard_body.contains("\"id_slot\":1"),
+        "standard auto-code should stay on a primary slot: {standard_body}"
+    );
+
+    let named = http_post(
+        loom_addr,
+        "/v1/chat/completions",
+        r#"{"model":"gemma","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}"#,
+    )
+    .await;
+    assert!(named.contains("200"), "{named}");
+    let metrics = http_get(metrics_addr, "/metrics").await;
+    assert!(metrics.contains("autorouter_ms"), "{metrics}");
+}
+
+async fn spawn_recording_mock(last: Arc<std::sync::Mutex<String>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let last = Arc::clone(&last);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if let Some(body) = req.split("\r\n\r\n").nth(1) {
+                    *last.lock().unwrap() = body.to_string();
+                }
+                let body = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_classify_mock() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("write a title") {
+                    r#"{"answers":{"tier":{"choice":"trivial"},"complexity":{"score":0.1}}}"#
+                } else {
+                    r#"{"answers":{"tier":{"choice":"standard"},"complexity":{"score":0.4}}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
 async fn spawn_slot_mock(spill_dir: std::path::PathBuf) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
