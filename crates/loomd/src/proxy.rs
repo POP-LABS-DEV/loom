@@ -181,6 +181,12 @@ impl Proxy {
             max_tokens: scan.as_ref().and_then(|scan| scan.max_tokens),
             est_tokens,
         };
+        if missing_ai_bus_route(&config, &path) {
+            return text_response(
+                StatusCode::NOT_IMPLEMENTED,
+                format!("no worker configured for {path}"),
+            );
+        }
         let Some(mut decision) = match_route(&config, &facts) else {
             return text_response(StatusCode::BAD_GATEWAY, "no matching route");
         };
@@ -353,6 +359,7 @@ impl Proxy {
         };
 
         if worker.pins_slots()
+            && !is_ai_bus_path(&path)
             && matches!(
                 decision.protocol,
                 RouteProtocol::Openai | RouteProtocol::Anthropic
@@ -1024,6 +1031,26 @@ fn notify_stuck_loop(session: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+fn is_ai_bus_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/embeddings" | "/v1/rerank" | "/v1/audio/transcriptions"
+    )
+}
+
+fn missing_ai_bus_route(config: &Config, path: &str) -> bool {
+    if !matches!(path, "/v1/rerank" | "/v1/audio/transcriptions") {
+        return false;
+    }
+    !config.route.iter().any(|route| {
+        route.match_path.as_deref() == Some(path)
+            || route
+                .match_path_prefix
+                .as_deref()
+                .is_some_and(|prefix| path.starts_with(prefix))
+    })
 }
 
 fn stamp_stuck_loop(response: &mut Response<ResponseBody>, policy: &str) {

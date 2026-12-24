@@ -280,6 +280,11 @@ target_worker = "npu-systemone"
 fallback_worker = "gpu-kev"
 
 [[route]]
+name = "embeddings"
+match_path = "/v1/embeddings"
+target_worker = "gpu-embed-8b"
+
+[[route]]
 name = "eco-subagent"
 match_header = { "X-Loom-Lane" = "eco" }
 max_tokens_lte = 256

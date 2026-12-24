@@ -1515,6 +1515,18 @@ mod tests {
                 .map(|worker| worker.id.as_str()),
             Some("gpu-primary")
         );
+        let embeddings = cfg
+            .route
+            .iter()
+            .find(|route| route.name == "embeddings")
+            .expect("embeddings");
+        assert_eq!(embeddings.target_worker.as_deref(), Some("gpu-embed-8b"));
+        assert!(
+            cfg.route
+                .iter()
+                .all(|route| route.match_path.as_deref() != Some("/v1/rerank")
+                    && route.match_path.as_deref() != Some("/v1/audio/transcriptions"))
+        );
     }
 
     #[test]

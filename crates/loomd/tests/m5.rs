@@ -585,6 +585,224 @@ async fn stuck_loop_hints_after_three_matching_turns() {
     assert!(metrics.contains("loom_stuck_loop_total 1"), "{metrics}");
 }
 
+#[tokio::test]
+async fn ai_bus_routes_embeddings_and_rejects_missing_rerank() {
+    let chat = spawn_labeled_mock("chat").await;
+    let embed = spawn_labeled_mock("embed").await;
+    let rerank = spawn_labeled_mock("rerank").await;
+    let audio = spawn_labeled_mock("audio").await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [memory_guard]
+        enabled = true
+        sys_mem_soft_gib = 20
+        sys_mem_idle_shed_gib = 14
+        sys_mem_emergency_gib = 10
+        nvme_spill_enabled = false
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        slots_total = 2
+        primary_slots = [0, 1]
+        models = ["gemma"]
+
+        [[worker]]
+        id = "gpu-embed-8b"
+        kind = "llama_server_http"
+        endpoint = "http://{embed}"
+        models = ["qwen3-embedding-8b"]
+        aliases = ["embed"]
+
+        [[worker]]
+        id = "mock-rerank"
+        kind = "llama_server_http"
+        endpoint = "http://{rerank}"
+        models = ["rerank"]
+
+        [[worker]]
+        id = "mock-audio"
+        kind = "llama_server_http"
+        endpoint = "http://{audio}"
+        device_class = "XDNA0"
+        models = ["whisper"]
+
+        [[route]]
+        name = "embeddings"
+        match_path = "/v1/embeddings"
+        target_worker = "gpu-embed-8b"
+
+        [[route]]
+        name = "rerank"
+        match_path = "/v1/rerank"
+        target_worker = "mock-rerank"
+
+        [[route]]
+        name = "audio"
+        match_path = "/v1/audio/transcriptions"
+        target_worker = "mock-audio"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        slot_class = "primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let embedded = http_post(
+        loom_addr,
+        "/v1/embeddings",
+        r#"{"model":"embed","input":"hello"}"#,
+    )
+    .await;
+    assert!(embedded.contains("200"), "{embedded}");
+    assert!(embedded.contains("embed"), "{embedded}");
+    assert!(
+        !embedded.contains("id_slot"),
+        "embeddings must skip chat slot pinning: {embedded}"
+    );
+
+    let chat_resp = http_post(
+        loom_addr,
+        "/v1/chat/completions",
+        r#"{"model":"gemma","messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .await;
+    assert!(chat_resp.contains("chat"), "{chat_resp}");
+
+    let ranked = http_post(
+        loom_addr,
+        "/v1/rerank",
+        r#"{"model":"rerank","query":"q","documents":["a"]}"#,
+    )
+    .await;
+    assert!(ranked.contains("rerank"), "{ranked}");
+
+    let heard = http_post(
+        loom_addr,
+        "/v1/audio/transcriptions",
+        r#"{"model":"whisper"}"#,
+    )
+    .await;
+    assert!(heard.contains("audio"), "{heard}");
+
+    let stage2 = http_post(
+        loom_addr,
+        "/v1/admin/memory-budget",
+        r#"{"available_gib":12}"#,
+    )
+    .await;
+    assert!(stage2.contains("stage=2"), "{stage2}");
+    let big = format!(r#"{{"model":"embed","input":"{}"}}"#, "x".repeat(600_000));
+    let pressured = http_post(loom_addr, "/v1/embeddings", &big).await;
+    assert!(pressured.contains("503"), "{pressured}");
+    assert!(
+        pressured
+            .to_ascii_lowercase()
+            .contains("x-loom-memory-pressure: stage2"),
+        "{pressured}"
+    );
+}
+
+#[tokio::test]
+async fn missing_rerank_worker_returns_clear_error() {
+    let chat = spawn_labeled_mock("chat").await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        models = ["gemma"]
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+    let missing = http_post(loom_addr, "/v1/rerank", r#"{"query":"q"}"#).await;
+    assert!(missing.contains("501"), "{missing}");
+    assert!(
+        missing.contains("no worker configured for /v1/rerank"),
+        "{missing}"
+    );
+}
+
+async fn spawn_labeled_mock(label: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = format!(
+                    "{{\"id\":\"{label}\",\"echo\":{}}}",
+                    serde_json_escape(req.split("\r\n\r\n").nth(1).unwrap_or(""))
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+fn serde_json_escape(text: &str) -> String {
+    format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    )
+}
+
 async fn spawn_recording_mock(last: Arc<std::sync::Mutex<String>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
