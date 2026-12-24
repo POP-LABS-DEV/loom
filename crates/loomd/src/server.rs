@@ -476,6 +476,7 @@ impl Daemon {
     }
 
     fn admin_slots(&self) -> Response<ResponseBody> {
+        let config = self.config();
         let map = self.proxy.schedulers.lock().expect("schedulers");
         let mut lines = Vec::new();
         for (worker, sched) in map.iter() {
@@ -489,6 +490,17 @@ impl Daemon {
                 lines.push(format!(
                     "{worker} spilled {} tokens={}",
                     spilled.filename, spilled.est_tokens
+                ));
+            }
+            if let Ok(cfg_worker) = config.worker(worker) {
+                let kv = config.kv_accounting(cfg_worker);
+                lines.push(format!(
+                    "{worker} kv_pool={} pool_tokens={} slots={} booked_tokens={} cache_idle_slots={}",
+                    if kv.unified { "shared" } else { "private" },
+                    kv.pool_tokens,
+                    kv.slots,
+                    kv.booked_tokens,
+                    kv.cache_idle_slots
                 ));
             }
         }

@@ -51,6 +51,34 @@ pub struct Config {
     pub group: Vec<GroupConfig>,
     #[serde(default)]
     pub canonicalize: CanonicalizeConfig,
+    #[serde(default)]
+    pub kv: KvConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct KvConfig {
+    #[serde(default = "default_true")]
+    pub unified: bool,
+    #[serde(default = "default_true")]
+    pub cache_idle_slots: bool,
+}
+
+impl Default for KvConfig {
+    fn default() -> Self {
+        Self {
+            unified: true,
+            cache_idle_slots: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KvAccounting {
+    pub unified: bool,
+    pub cache_idle_slots: bool,
+    pub slots: u32,
+    pub pool_tokens: u32,
+    pub booked_tokens: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -602,6 +630,10 @@ impl Config {
         ClassifyPolicy::from_config(self)
     }
 
+    pub fn kv_accounting(&self, worker: &WorkerConfig) -> KvAccounting {
+        worker.kv_accounting(&self.kv)
+    }
+
     pub fn arbiter_enabled(&self) -> bool {
         self.npu_arbiter
             .as_ref()
@@ -680,6 +712,50 @@ impl WorkerConfig {
             && (self.slots_total.is_some()
                 || self.primary_slots.is_some()
                 || self.ephemeral_slots.is_some())
+    }
+
+    pub fn command_has_flag(&self, flag: &str) -> bool {
+        self.command.iter().any(|arg| arg == flag)
+    }
+
+    pub fn ctx_tokens(&self) -> u32 {
+        if let Some(n_ctx) = self.n_ctx {
+            return n_ctx;
+        }
+        command_flag_u32(&self.command, "-c")
+            .or_else(|| command_flag_u32(&self.command, "--ctx-size"))
+            .unwrap_or(4096)
+    }
+
+    pub fn kv_accounting(&self, kv: &KvConfig) -> KvAccounting {
+        let slots = self.slots_total.unwrap_or(1).max(1);
+        let pool_tokens = self.ctx_tokens();
+        let unified = if self.command_has_flag("--no-kv-unified") {
+            false
+        } else if self.command_has_flag("--kv-unified") || self.command_has_flag("-kvu") {
+            true
+        } else {
+            kv.unified
+        };
+        let cache_idle_slots = if self.command_has_flag("--no-cache-idle-slots") {
+            false
+        } else if self.command_has_flag("--cache-idle-slots") {
+            true
+        } else {
+            kv.cache_idle_slots
+        };
+        let booked_tokens = if unified {
+            pool_tokens
+        } else {
+            pool_tokens.saturating_mul(slots)
+        };
+        KvAccounting {
+            unified,
+            cache_idle_slots,
+            slots,
+            pool_tokens,
+            booked_tokens,
+        }
     }
 
     pub fn needs_npu(&self) -> bool {
@@ -817,6 +893,13 @@ fn expand_opt(value: &mut Option<String>) {
 }
 
 /// Parse sizes such as `16 GiB`, `512MiB`, or a raw byte count.
+fn command_flag_u32(command: &[String], flag: &str) -> Option<u32> {
+    command
+        .windows(2)
+        .find(|pair| pair[0] == flag)
+        .and_then(|pair| pair[1].parse().ok())
+}
+
 pub fn parse_byte_size(text: &str) -> Result<u64, ConfigError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1259,6 +1342,9 @@ mod tests {
         let qwen = cfg.worker("gpu-qwen").unwrap();
         assert!(!qwen.is_loadable());
         let embed = cfg.worker("gpu-embed-8b").unwrap();
+        let kv = cfg.kv_accounting(gemma);
+        assert!(kv.unified);
+        assert_eq!(kv.booked_tokens, kv.pool_tokens);
         assert!(embed.is_resident());
         assert_eq!(embed.idle_ttl_s(1800), None);
         assert_eq!(cfg.supervisor.health_timeout_s, 30);
@@ -1276,6 +1362,76 @@ mod tests {
         assert_eq!(route.fallback_worker.as_deref(), Some("gpu-kev"));
         let kev = cfg.worker("gpu-kev").unwrap();
         assert!(!kev.is_loadable());
+        let gemma = cfg.worker("gpu-primary").unwrap();
+        assert!(gemma.command.iter().any(|arg| arg == "--kv-unified"));
+        let kv = cfg.kv_accounting(gemma);
+        assert!(kv.unified);
+        assert_eq!(kv.pool_tokens, 32768);
+        assert_eq!(kv.booked_tokens, 32768);
+        assert_eq!(kv.slots, 4);
+    }
+
+    #[test]
+    fn private_kv_books_a_cache_per_slot() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [kv]
+            unified = false
+            cache_idle_slots = false
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+            slots_total = 4
+            command = ["llama-server", "-c", "8192", "--parallel", "4"]
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap();
+        let worker = cfg.worker("gpu-primary").unwrap();
+        let kv = cfg.kv_accounting(worker);
+        assert!(!kv.unified);
+        assert_eq!(kv.pool_tokens, 8192);
+        assert_eq!(kv.booked_tokens, 32768);
+    }
+
+    #[test]
+    fn unified_kv_books_one_shared_pool() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [kv]
+            unified = true
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+            slots_total = 4
+            command = ["llama-server", "-c", "8192", "--parallel", "4", "--kv-unified"]
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap();
+        let worker = cfg.worker("gpu-primary").unwrap();
+        let kv = cfg.kv_accounting(worker);
+        assert!(kv.unified);
+        assert_eq!(kv.booked_tokens, 8192);
+        assert_ne!(kv.booked_tokens, 8192 * 4);
     }
 
     #[test]

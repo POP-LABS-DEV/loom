@@ -27,6 +27,10 @@ enabled = true
 pin_timestamps = true
 sort_tool_keys = true
 
+[kv]
+unified = true
+cache_idle_slots = true
+
 [radix]
 primary_token_threshold = 8192
 ephemeral_max_tokens = 256
@@ -86,6 +90,7 @@ command = [
   "-ngl", "999", "-fa", "on", "-lm", "none", "-ctk", "q8_0", "-ctv", "q8_0",
   "-b", "2048", "-ub", "512", "--jinja",
   "-c", "32768", "--parallel", "4", "--cache-prompt", "--slots",
+  "--kv-unified", "--cache-idle-slots",
   "--slot-save-path", "/run/loom/slots",
   "--temp", "1.0", "--top-p", "0.95", "--top-k", "64",
 ]
