@@ -564,6 +564,162 @@ async fn systemone_falls_back_when_npu_held() {
 }
 
 #[tokio::test]
+async fn idle_ggml_xdna_yields_background_systemone() {
+    let npu = spawn_mock("npu", false, None).await;
+    let fallback = spawn_mock("fallback", false, None).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let dir = std::env::temp_dir().join(format!("loom-idle-xdna-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let power = dir.join("online");
+    std::fs::write(&power, "1\n").unwrap();
+    let device = dir.join("accel");
+    std::fs::write(&device, "").unwrap();
+    let pidfile = dir.join("opener.pid");
+    let _ = std::fs::remove_file(&pidfile);
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import os, sys, time
+path, pidfile = sys.argv[1], sys.argv[2]
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+if os.fork() > 0:
+    os._exit(0)
+fd = os.open(path, os.O_RDONLY)
+open(pidfile, "w").write(str(os.getpid()))
+time.sleep(60)
+os.close(fd)
+"#,
+        )
+        .arg(&device)
+        .arg(&pidfile)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let started = std::time::Instant::now();
+    let opener_pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&pidfile)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(2) {
+            panic!("unmanaged opener did not publish pid");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [npu_arbiter]
+        enabled = true
+        device_path = "{device}"
+        power_supply_glob = "{power}"
+        flm_idle_unload_s = 1
+        handoff_drain_ms = 50
+        ac_spill_p2_to_fallback = true
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://127.0.0.1:9"
+
+        [[worker]]
+        id = "hybrid-spec"
+        kind = "local_spec_ffi"
+        engine = "mock"
+        speculation_profile = "xdna-suffix"
+        target_device = "CPU"
+        draft_device = "XDNA0"
+        xclbin_owner = "ggml-xdna"
+        npu_priority = "interactive"
+        models = ["hybrid-spec"]
+
+        [[worker]]
+        id = "npu-systemone"
+        kind = "flm_systemone_http"
+        endpoint = "http://{npu}"
+        device_class = "XDNA0"
+        xclbin_owner = "flm"
+
+        [[worker]]
+        id = "gpu-systemone-fallback"
+        kind = "systemone_http"
+        endpoint = "http://{fallback}"
+        device_class = "Vulkan0"
+
+        [[route]]
+        name = "systemone-gateway"
+        match_path = "/v1/systemone"
+        protocol = "systemone"
+        target_worker = "npu-systemone"
+        fallback_worker = "gpu-systemone-fallback"
+        respect_priority_header = true
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#,
+        device = device.display(),
+        power = power.display()
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let chat = http_post(
+        loom_addr,
+        "/v1/chat/completions",
+        r#"{"model":"hybrid-spec","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .await;
+    assert!(chat.contains("200"), "{chat}");
+    let npu_state = http_get(loom_addr, "/v1/npu").await;
+    assert!(npu_state.contains("owner=ggml-xdna"), "{npu_state}");
+    assert!(npu_state.contains("inflight=0"), "{npu_state}");
+
+    let resp = http_post_headers(
+        loom_addr,
+        "/v1/systemone",
+        r#"{"state":"x"}"#,
+        "X-Loom-Priority: background\r\n",
+    )
+    .await;
+    assert!(resp.contains("200"), "{resp}");
+    assert!(resp.contains("npu"), "{resp}");
+    assert!(
+        !resp
+            .to_ascii_lowercase()
+            .contains("x-loom-fallback-reason: npu_busy_spec"),
+        "{resp}"
+    );
+
+    sleep(Duration::from_millis(2500)).await;
+    let idle = http_get(loom_addr, "/v1/npu").await;
+    assert!(idle.contains("owner=none"), "{idle}");
+    let _ = std::process::Command::new("kill")
+        .arg(opener_pid.to_string())
+        .status();
+}
+
+#[tokio::test]
 async fn memory_budget_endpoint_answers() {
     let chat = spawn_mock("chat", false, None).await;
     let loom_addr = free_addr().await;
