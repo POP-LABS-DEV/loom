@@ -33,6 +33,12 @@ On-demand model loading and unloading uses `llama-server`'s native `/models/load
 
 The example routes in [config.md](config.md) send `X-Loom-Lane: eco` requests with `max_tokens_lte = 256` to `npu-resident` on the ephemeral slot class, and send the default primary coding route to `gpu-primary` on the primary slot class.
 
+M5 adds per-worker `speculation_profile` values: `xdna-suffix`, `mtp`, `eagle3`, `dflash2`, and `ngram-cache`. The n-gram cache can run with a draft model or alone when Voxtype or `file-golem` holds the NPU. A profile whose backend is missing fails closed.
+
 ## Coupling to `ggml-xdna`
 
 Milestone M4 is coupled to `ggml-xdna` P3b. The in-process FFI worker needs `libggml-xdna.so` from `~/Engineering/xdna` before NPU drafting can run. See [roadmap.md](roadmap.md) and [siblings.md](siblings.md).
+
+`loom-spec` now contains the adaptive-K loop, suffix-automaton lookup, greedy verify, a mock engine, and a lazy `libllama` FFI path. `loomd` sends `local_spec_ffi` chat to that worker instead of HTTP-forwarding it. The arbiter drains an idle owner and runs the configured unload hook before a different owner opens the NPU.
+
+On 2026-12-23 the live code-edit bench used Qwen2.5-72B-Instruct Q4_K_M on `ROCm0` and Qwen2.5-1.5B-Instruct Q4_K_M on `XDNA0`, 256 generated tokens, after an untimed warmup. Target-only greedy was 4.313 tok/s in 59.36 s. Speculative decode was 5.653 tok/s in 45.29 s, a 1.31x wall-clock speedup. That run exact-matched the greedy text. A later split can still come from the llama.cpp width-1 versus batched-verify hairline ties tracked as `bd-ywc`. A CPU draft can be faster than the `XDNA0` draft because the CPU has more memory bandwidth; the M4 path still drafts on `XDNA0`.

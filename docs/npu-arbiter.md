@@ -20,6 +20,8 @@ All NPU consumers declare a priority class, or acquire an explicit lease via `PO
 2. Trigger explicit context release (for example the `flm` unload API, idle-TTL expiry, or `ggml-xdna` context release).
 3. Verify `/dev/accel/accel0` refcount drops before granting the incoming lease.
 
+If the current owner is idle, a different P1 owner can take the device without waiting for `flm_idle_unload_s`. The arbiter drains in-flight work, runs the release hook, and refuses the new lease while the device still looks busy.
+
 Exclusive `.xclbin` ownership is required because two processes can share the 6×8 AIE2P tile array only when they load the same `.xclbin` UUID. A different UUID fails with `-EBUSY`.
 
 ## Power-source policy
@@ -37,11 +39,13 @@ The example `[npu_arbiter]` table sets `flm_idle_unload_s = 60`, `handoff_drain_
 Every `/v1/systemone` and `/v1/chat/completions` response is stamped with:
 
 - `X-Loom-Device: XDNA0 | Vulkan0 | ROCm0 | Remote | CPU`
-- `X-Loom-Fallback-Reason: none | npu_busy_spec | npu_busy_realtime | backend_timeout | battery_deferred`
+- `X-Loom-Fallback-Reason: none | npu_busy_spec | npu_busy_realtime | backend_timeout | battery_deferred | remote_unreachable | metered_network | cloud_budget`
 
 ## Optional System 1 → System 2 auto-routing
 
 When a chat route enables `systemone_classify = true`, `loom` can perform a single-pass `/v1/systemone` check (`trivial_subagent` vs. `standard_code` vs. `deep_reasoning`) in about 50–100 ms. Low-value subagent calls stay off the primary 70B GPU pool.
+
+M5 names that cascade with the catalog aliases `auto` and `auto-code`. The classify pass may call live `/v1/systemone`. The local tiers are NPU or tiny model, then 31B–72B on the 8060S. The cloud tier stays off: `cloud_worker` is empty and tests mock any cloud path. Fallback reasons later include `metered_network` and `cloud_budget`.
 
 ## Example SystemOne route
 
@@ -54,4 +58,4 @@ fallback_worker = "gpu-systemone-fallback"
 respect_priority_header = true   # Uses X-Loom-Priority: realtime|interactive|background
 ```
 
-The `npu-systemone` worker is `flm_systemone_http` at `http://127.0.0.1:52625` with `xclbin_owner = "flm"`. The fallback worker is `systemone_http` at `http://127.0.0.1:8083` on `Vulkan0`.
+The `npu-systemone` worker is `flm_systemone_http` at `http://127.0.0.1:52625` with `xclbin_owner = "flm"`. The fallback worker is `systemone_http`. On this laptop that fallback is `gpu-kev` on `8086`. `mammoth-1` is a separate GPU decision worker on `8083`. See [systemone.md](systemone.md).

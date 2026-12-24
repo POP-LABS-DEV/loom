@@ -27,6 +27,8 @@ Compositor protection must survive a `loomd` crash. That is why Layers 1, 2, and
 - `file-golem` (P3.5) and `fs-guard` (P3.3) should call `POST /v1/systemone` on `loom` as soon as M1 lands.
 - Voxtype Whisper encoding is a P0 realtime NPU consumer.
 - `bastion` is the coding-agent sandbox on Track A of the xdna multitenancy research. It does not sit on the `loom` request path.
+- Sentinel is unimplemented. `loom-scrub` starts from a local fixture policy; Sentinel and `fs-policy.toml` can supply rules later. WarTable consumes the flight-recorder schema. `hypr-agentd` remains the desktop agent runtime. Any configured `remote_http` worker can receive spill, including the Dell T630, a personal-cloud VM, or a hosted GPU box. Colab-style runtimes are an M7 batch lane, not interactive spill.
+- Loom does not own vector search, RAG chunking, agent loops, or MCP tool execution.
 
 ## Upstream PR targets
 

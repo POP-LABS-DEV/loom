@@ -72,5 +72,11 @@ Local agentic coding and desktop automation hammer heterogeneous NPU plus iGPU h
 | SystemOne pool | `flm serve` on `XDNA0`, with Vulkan or remote burst fallback |
 | Hybrid speculative worker | In-process `XDNA0` draft plus `ROCm0`/`Vulkan0` target verify |
 | Primary GPU pool | `llama-server` with `--parallel N` and `/slots` for 31B–70B models |
+| `loom-memguard` | PSI and unified-memory shedding inside `loomd` |
+| M5 canonicalize / auto-router / local AI bus | Tool-schema pins, `auto` cascade, embeddings, rerank, audio, coalescing |
+| M6 `loom-scrub` / fleet / flight recorder | Cloud redaction from a local fixture, laptop power policy, config-driven remote workers, response cache, trace replay |
+| M7 batch lane | Colab-style submit/poll/fetch; interactive chat stays local or on a remote HTTP worker |
+
+Later tracks add `loom-scrub` on the cloud egress path, a local AI bus for embeddings, rerank, and audio, remote workers, and a flight recorder. Those stay behind M5–M7. `loomd` does not become a vector database, RAG chunker, agent loop, MCP tool runner, or notebook IDE. See the Non-Goals section in [spec.md](spec.md).
 
 The remaining docs cover each subsystem in full. The complete source text is in [spec.md](spec.md).

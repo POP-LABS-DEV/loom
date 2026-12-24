@@ -25,7 +25,7 @@ SlotState { worker_id, slot_id, class, last_used_ns, est_tokens, checkpoint_path
 
 ## Bounded-load consistent hashing (multi-worker)
 
-When fanning out across multiple backends (for example local PX13 plus an always-on personal-cloud VM or Dell T630), `loom` hashes the leading system/repo prefix onto a 128-vnode consistent ring with a bounded-load ceiling of `c = 1.25 × mean load`. Hot prefixes stay sticky, and burst queues still receive work.
+When fanning out across multiple backends (for example local PX13 plus any configured `remote_http` worker), `loom` hashes the leading system/repo prefix onto a 128-vnode consistent ring with a bounded-load ceiling of `c = 1.25 × mean load`. Hot prefixes stay sticky, and burst queues still receive work.
 
 ## Automatic NVMe / `tmpfs` cold-spill slot checkpointing
 
@@ -37,3 +37,5 @@ When all protected primary slots are occupied and a new long-context session arr
 4. A background janitor enforces a configurable byte budget (`max_spill_bytes`) using LRU eviction on checkpoint files.
 
 Spill configuration lives in `[spill]` in [config.md](config.md): `dir`, `max_bytes`, and `min_tokens_to_spill`.
+
+M5 fingerprints the canonicalized prompt, not the raw client key order. `loomctl prewarm` writes `/run/loom/slots/repo-<hash>.bin` for an idle AC restore. After unified-KV spill accounting lands, `--kv-unified` is the intended default and spill uses the shared pool rather than a private cache per slot. The stuck-loop detector stores a rolling BLAKE3 of recent assistant and tool-error turns on the session leaf.

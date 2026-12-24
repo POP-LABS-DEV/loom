@@ -120,6 +120,75 @@ priority = "X-Loom-Priority"
 eco_lane_value = "eco"
 ```
 
-`[[route]]` matchers are `match_path`, `match_path_prefix`, `match_header`, `match_model`, `max_tokens_lte`, and `min_tokens_gte`. `protocol` is `openai`, `anthropic`, or `systemone`. A llama worker can set `slot_save_path` and `unload_path`.
+`[[route]]` matchers are `match_path`, `match_path_prefix`, `match_header`, `match_model`, `max_tokens_lte`, and `min_tokens_gte`. `protocol` is `openai`, `anthropic`, or `systemone`. A llama worker can set `slot_save_path` and `unload_path`. A worker can list `models` and `aliases`. `GET /v1/models` returns that catalog plus loaded state. A request `model` selects the worker that owns the name, unless a header route already matched.
+
+Supervisor keys live on each worker: `command` argv, `health_path`, `ttl_s`, `group`, `resident`, `loadable`, and `env`. `$HOME` and `${HOME}` expand when the config loads, so committed TOML does not store a home directory. `[supervisor]` sets `default_ttl_s` and `health_timeout_s`. `[[group]]` marks exclusive swap sets. `loomd` starts the matching backend, waits for `/health`, swaps exclusive group members, and unloads idle non-resident workers. `loadable = false` keeps a catalog name and refuses the load. `GET /running` lists live workers. `POST /api/models/unload` stops them. SIGHUP reloads a parseable config without dropping the listener.
+
+SystemOne workers use `kind = "flm_systemone_http"` or `kind = "systemone_http"` and answer `POST /v1/systemone`. See [systemone.md](systemone.md).
+
+A `local_spec_ffi` worker reads `target_model`, `draft_model`, `target_device`, `draft_device`, `k_min`, `k_max`, `enable_prompt_lookup`, and `npu_priority`. `engine` is `llama` or `mock`. The llama engine also needs `llama_lib_dir`, and can take `ggml_backend_dir`, `xdna_backend`, `n_ctx`, and `n_gpu_layers`. The supervisor loads that worker in process on the first request. The default chat route stays on the configured GPU worker until a client names the hybrid-spec catalog model.
 
 The loom source spec itself does not define `[memory_guard]`. The table above is recorded here so the sibling contract is visible from this repo.
+
+M5 and M6 add these optional tables. They stay absent from the live M1–M4 `loom.toml` until those milestones start. `auto` and `auto-code` are catalog aliases, not hardcoded daemon routes. Live `/v1/systemone` classify is signed off. `cloud_worker` stays empty, cloud tests use a mock, and `daily_budget_usd` stays `0`. Remote spill uses configured `remote_http` workers and `[power].spill_workers`. An empty list stays local. M7 batch stays disabled with `credit_budget = 0`. Sentinel is unimplemented, so scrub starts from a local fixture policy. See [spec.md](spec.md).
+
+```toml
+[canonicalize]
+enabled = true
+pin_timestamps = true
+sort_tool_keys = true
+
+[prewarm]
+enabled = true
+ac_only = true
+idle_only = true
+checkpoint_prefix = "repo-"
+
+[kv]
+unified = true
+cache_idle_slots = true
+
+[autorouter]
+enabled = true
+aliases = ["auto", "auto-code"]
+trivial_worker = "npu-systemone"
+standard_worker = "gpu-primary"
+cloud_worker = ""
+
+[stuck_loop]
+window = 6
+matches = 3
+policy = "hint"
+
+[cloud]
+enabled = false
+daily_budget_usd = 0
+metered_policy = "local"
+
+[scrub]
+enabled = true
+policy_path = "loom-scrub.fixture.toml"
+
+[coalesce]
+embeddings_ms = 20
+systemone_ms = 20
+
+[power]
+upower = true
+hwmon = true
+spill_workers = []
+
+[response_cache]
+exact = true
+semantic = false
+
+[flight_recorder]
+enabled = true
+sink = "sqlite"
+
+[batch]
+enabled = false
+credit_budget = 0
+```
+
+A `local_spec_ffi` worker may set `speculation_profile = "xdna-suffix"`, `"mtp"`, `"eagle3"`, `"dflash2"`, or `"ngram-cache"`. A remote server uses `kind = "remote_http"` with `endpoint`, `trust`, `auth_env`, and `health_path`. The same `loomd` binary can run on that server as the worker.

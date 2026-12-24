@@ -1,6 +1,6 @@
 # `loom` — Zero-Alloc Prefix-Aware Rust Inference Router & NPU Arbiter
 
-`loom` is a stripped-down, zero-allocation Rust inference router and local NPU arbitrator designed for AI coding and desktop automation workflows on heterogeneous unified-memory hardware (such as a Strix Halo Ryzen AI MAX+ 395 with XDNA 2 NPU $+$ Radeon 8060S iGPU $+$ $128\text{ GB}$ RAM). It sits on `127.0.0.1:8080` and `/run/loom/loom.sock` between local consumers—coding agents (`agy` / Antigravity CLI, `OpenCode CLI`, Cursor, Claude-compatible harnesses, MCP tools) and always-on desktop daemons (`fs-guard`, `file-golem`, Voxtype)—and local inference backends (`llama-server`, in-process `libllama` $+$ `libggml-xdna.so` speculative workers, and `flm serve` SystemOne sidecars).
+`loom` is a stripped-down, zero-allocation Rust inference router and local NPU arbitrator designed for AI coding and desktop automation workflows on heterogeneous unified-memory hardware (such as a Strix Halo Ryzen AI MAX+ 395 with XDNA 2 NPU $+$ Radeon 8060S iGPU $+$ $128\text{ GB}$ RAM). It sits on `127.0.0.1:8080` and `/run/loom/loom.sock` between local consumers—coding agents (`agy` / Antigravity CLI, `OpenCode CLI`, Cursor, Claude-compatible harnesses, MCP tools) and always-on desktop daemons (`fs-guard`, `file-golem`, Voxtype)—and local inference backends (`llama-server`, in-process `libllama` $+$ `libggml-xdna.so` speculative workers, and `flm serve` SystemOne sidecars). M6 may also send a configured remote-worker or cloud frontier request after the matching trust, scrub, and budget checks.
 
 ---
 
@@ -61,6 +61,28 @@ Local agentic coding and desktop automation hammer heterogeneous NPU $+$ iGPU ha
   |   burst fallback  | |  ROCm0/Vulkan0     | | (31B-70B models)        |
   |   (kev-4b / d1)   | |  target verify)    | |                         |
   +-------------------+ +--------------------+ +-------------------------+
+```
+
+M1–M4 keep that layout. Later tracks add the boxes below without changing the M1/M2 hot path:
+
+```text
+  M5: canonicalize + timestamp pin (loom-wire)
+      auto / auto-code local cascade (/v1/systemone + loom-arbiter)
+      embeddings / rerank / audio bus + 15-25 ms coalesce
+      repo prewarm snapshots + unified KV accounting
+      pluggable loom-spec profiles, including standalone ngram-cache
+
+  M6: loom-scrub + Anthropic cache_control on cloud egress only
+      NetworkManager metered detect + daily cloud budget
+      UPower / amdgpu hwmon / config-driven remote workers
+      exact BLAKE3 response cache (+ opt-in semantic tier)
+      flight-recorder ring -> SQLite/Parquet; loomctl replay
+
+  M7: batch adapters for Colab-style credit runtimes
+      submit / poll / fetch; interactive chat stays off this lane
+
+  Always: loom-memguard inside loomd; Non-Goals keep agent loops,
+          RAG, vector DBs, and MCP tool execution outside loomd.
 ```
 
 ---
@@ -148,8 +170,60 @@ All NPU consumers declare a priority class (or acquire an explicit lease via `PO
    * **Dual-Stack Hygiene:** Never run `Vulkan0` and `ROCm0` inside the same worker process; keep lightweight SystemOne GPU fallback isolated in its own `Vulkan0` worker process (zero KFD startup overhead).
 3. **Observability Headers:** Every `/v1/systemone` (and `/v1/chat/completions`) response is stamped with:
    * `X-Loom-Device: XDNA0 | Vulkan0 | ROCm0 | Remote | CPU`
-   * `X-Loom-Fallback-Reason: none | npu_busy_spec | npu_busy_realtime | backend_timeout | battery_deferred`
+   * `X-Loom-Fallback-Reason: none | npu_busy_spec | npu_busy_realtime | backend_timeout | battery_deferred | remote_unreachable | metered_network | cloud_budget`
 4. **Optional System 1 $\to$ System 2 Auto-Routing:** When a chat route enables `systemone_classify = true`, `loom` can perform a single-pass `/v1/systemone` check (`trivial_subagent` vs. `standard_code` vs. `deep_reasoning`) in $\sim 50\text{--}100\text{ ms}$ to keep low-value subagent calls off the primary $70\text{B}$ GPU pool.
+
+### 3.6 Unified-memory shedding (`loom-memguard`)
+
+`loom-arbiter` is specified in §3.5. Layer 3 `loom-memguard` lives inside `loomd`, not as a separate crate. It watches PSI, `MemAvailable`, GTT usage, `/run/loom/slots`, and `ai-inference.slice` `memory.high`, then sheds on the four-stage ladder from the `px13-mem` sibling spec. `POST /v1/admin/memory-budget` is the `ram-profile` hook. OS slice policy stays in `px13-mem`. M1 and M2 do not take a memguard dependency. Later tracks that load extra models, keep response caches, or prewarm repo snapshots must honor the same stage 2 reject and unload path.
+
+### 3.7 KV-cache force multipliers
+
+These stay off the M1/M2 hot path. They reuse `loom-wire` slabs and `loom-radix` fingerprints.
+
+* **Zero-alloc prompt and tool-schema canonicalization (`loom-wire`).** Before radix hashing, `loomd` rewrites tool-definition objects into a deterministic key order and replaces volatile top-of-prompt timestamps with a session-stable pin. The rewrite lands in a pooled slab. It does not build a `serde_json::Value` tree, and it does not allocate per forwarded SSE chunk. Clients and MCP servers that reshuffle tool keys or stamp `now` into the system prompt must not bust `loom-radix` prefixes.
+* **Pre-warmed repo KV snapshots (`loomctl prewarm`).** An idle, AC-only job compiles a repository `AGENTS.md`, a shallow directory map, and core headers into `/run/loom/slots/repo-<hash>.bin`. A cold session that matches that repo prefix restores the snapshot instead of prefilling from scratch. The job yields to interactive traffic, memguard stage 2, and battery policy.
+* **`llama-server` unified KV coordination.** When a worker sets `--kv-unified` or `--cache-idle-slots`, `loom-radix` and `/slots` spill account for one shared KV pool. Loom does not also reserve a full private cache per slot. Slot pinning, protected classes, and restore stay in force. The spill byte budget is the unified pool plus checkpoint files, not the sum of isolated slot caches. After that accounting lands, `--kv-unified` is the intended default.
+
+### 3.8 SystemOne semantic auto-router and stuck-loop circuit breaker
+
+* **Virtual `auto` and `auto-code` aliases.** A request that names `auto` or `auto-code` runs one `/v1/systemone` `choice` plus `score` pass on the latest turn, budgeted at about 100 ms. The cascade is config-driven:
+  * trivial tasks (titles, commit messages, formatting) go to the NPU or a tiny local model
+  * standard code edits and debugging go to a local 31B–72B worker on the 8060S
+  * high-complexity architecture or debugging stays on the strongest configured local worker while `[autorouter].cloud_worker` is empty
+* The aliases live in `loom.toml`. Daemon logic does not hard-code model names. The classify pass may call live `/v1/systemone`. Cloud cascade stays disabled: no real cloud frontier worker is configured, and tests mock any cloud path so a request cannot spend money. `kev` stays unused until it runs on the NPU. git-guard keeps `[llm] enabled = false`.
+* **Stuck-loop detector.** `loom-radix` keeps a rolling BLAKE3 hash of the last $N$ assistant and tool-error turns per `X-Loom-Session`. Three consecutive loop matches fire a configured policy: escalate one turn to a stronger local or cloud tier, inject a short circuit-breaker hint, or emit a Hyprland desktop notification. The detector records the event. It does not execute tools or continue the agent loop.
+
+### 3.9 Cloud egress boundary, reversible streaming redaction, and cost guardrails
+
+Local-only traffic never enters this path. The M1/M2 0-alloc SSE guarantee stays on local passthrough.
+
+* **`loom-scrub`.** Outbound Anthropic, OpenAI, and Gemini calls run a compiled Aho-Corasick plus regex pass. Sentinel is unimplemented, so the first rule source is a local fixture policy shipped with loom tests. Later, Sentinel and `fs-policy.toml` can replace that fixture. API keys, SSH keys, internal hostnames such as `yyzlab`, LAN IPs, and sensitive paths become deterministic session tokens such as `<LOOM_SECRET_01>`. Return SSE chunks are rewritten in a bounded pooled buffer so diffs still apply and raw secrets do not reappear. Redacted cloud streams may use those pooled buffers. Local streams stay 0-alloc. Cloud egress itself stays off until a real cloud worker is chosen.
+* **Cloud prompt-cache breakpoints.** `loom-wire` splices Anthropic `cache_control: {"type": "ephemeral"}` into long system prompts and tool arrays on outbound cloud requests.
+* **Metered network and budget degrade.** `loomd` watches NetworkManager over D-Bus for hotspot or metered links and enforces a daily cloud spend budget. The starting budget is `daily_budget_usd = 0`. Custom or advanced budget policy comes later. Non-essential cloud calls fall back to a local model or are blocked. The response stamps `X-Loom-Fallback-Reason` with `metered_network` or `cloud_budget`.
+
+### 3.10 Next-gen speculative strategies and the local AI bus
+
+* **Pluggable speculation profiles (`loom-spec`).** Each `local_spec_ffi` worker names a profile in `loom.toml`: native MTP (`draft-mtp`), EAGLE-3 (`draft-eagle3`), block-diffusion drafts (`DFlash2` / `DSpark` / `LiliCorr`), `XDNA0` draft plus suffix-automaton prompt lookup, or a ~16 MB rolling-hash `ngram-cache`. The n-gram cache can combine with a draft model, or run alone when Voxtype or `file-golem` holds the NPU lease. Profiles that need `XDNA0` still take a `loom-arbiter` lease. A profile whose backend is missing fails closed with a clear error.
+* **Full local AI bus.** `loomd` routes `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions`, and `/v1/systemone` under the same arbiter leases and memguard stages as chat.
+* **Micro-batch coalescing.** A configurable 15–25 ms window packs bursty `/v1/embeddings` and `/v1/systemone` calls, such as `file-golem` triage or repo indexing, into dense batches.
+
+### 3.11 Power, thermal, and fleet routing plus response caching
+
+* **Policy inputs.** Subscribe to UPower over D-Bus and read `amdgpu` `hwmon` junction temperature and wattage. AC plus cool keeps full 8060S (`ROCm0` / `Vulkan0`) plus `XDNA0` drafting. Battery or thermal throttle uses an eco quant or NPU prefill on this laptop, or a reachable configured remote worker.
+* **Remote workers.** Fleet spill is not T630-specific. Any configured server can receive requests through `kind = "remote_http"`: a home bare-metal box such as the Dell T630, a personal-cloud VM, or a cloud-hosted GPU machine that speaks OpenAI-compatible HTTP. The same `loomd` binary can run on that server as the remote worker, supervising that machine's backends the way laptop `loomd` already does. Laptop `loomd` stays the client-facing router. Endpoints, auth env vars, and trust class live in `loom.toml`. No host is hardcoded.
+* **Trust classes.** `trust = "lan"` or `"wireguard"` is a private path and does not use cloud frontier APIs. `trust = "hosted"` leaves the machine for a third-party GPU host, so TLS, auth, and the cloud budget apply. Unreachable remotes fall back to the local eco path and stamp `X-Loom-Fallback-Reason: remote_unreachable`. `[power].spill_workers` lists the remote worker ids to try. An empty list keeps work on this laptop.
+* **Frontier APIs stay separate.** Anthropic, OpenAI, and Gemini remain the M6 cloud egress path with scrub and `daily_budget_usd = 0`. A rented GPU box running `llama-server` or `loomd` is a remote worker, not a frontier API.
+* **Response cache.** An in-memory or LMDB exact BLAKE3 cache serves 0 ms hits for deterministic calls such as repeated `fs-guard` command checks, duplicate `file-golem` probes, and linting. An optional semantic tier is opt-in and stays off for code edits and tool-call traffic. Cache memory counts against memguard.
+
+### 3.13 Batch lane for Colab-style runtimes
+
+Colab and similar credit notebooks are batch workers, not interactive spill targets. They are ephemeral, start slowly, and spend credits. M7 adds a batch adapter that can submit a job, poll it, and fetch the result. Interactive chat, tool-call turns, and `/v1/systemone` stay off this lane. `[batch].enabled` defaults to false and `credit_budget` starts at 0 so Colab credits are not spent by accident. The adapter does not become an agent runtime or notebook IDE.
+
+### 3.12 Flight recorder, energy telemetry, and shadow trace replay
+
+* **Flight recorder.** `loom-wire` pushes compact fixed-size telemetry structs into an async lock-free ring. A background task flushes SQLite or Parquet in a WarTable-compatible schema: client app (`agy`, `OpenCode`, `hypr-agentd`, `file-golem`, `fs-guard`, Voxtype), model, TTFT, tok/s, KV cache hit %, local joules from RAPL plus `amdgpu` power sysfs, and estimated cloud dollars saved. The SSE hot path does not allocate for this record.
+* **Shadow / A-B replay (`loomctl replay`).** Recorded production traces replay offline across backends (`ROCm0` vs `Vulkan0`), quantizations, speculation profiles, and eviction policies. The report includes TTFT, KV reuse, and draft acceptance. This is distinct from the M2 `loomctl replay-trace` KV gate.
 
 ---
 
@@ -242,6 +316,79 @@ target_worker = "gpu-primary"
 slot_class = "primary"
 ```
 
+Later tracks add these tables. They are absent from the M1–M4 example on purpose:
+
+```toml
+[canonicalize]
+enabled = true
+pin_timestamps = true
+sort_tool_keys = true
+
+[prewarm]
+enabled = true
+ac_only = true
+idle_only = true
+checkpoint_prefix = "repo-"
+
+[kv]
+unified = true                  # default after spill accounting lands
+cache_idle_slots = true
+
+[autorouter]
+enabled = true                  # live /v1/systemone classify is signed off
+aliases = ["auto", "auto-code"]
+trivial_worker = "npu-systemone"
+standard_worker = "gpu-primary"
+cloud_worker = ""               # empty disables the cloud tier; tests mock cloud
+
+[stuck_loop]
+window = 6
+matches = 3
+policy = "hint"                 # hint | escalate | notify
+
+[cloud]
+enabled = false
+daily_budget_usd = 0            # custom budget policy comes later
+metered_policy = "local"        # local | block
+
+[scrub]
+enabled = true
+policy_path = "loom-scrub.fixture.toml"  # Sentinel is unimplemented
+
+[coalesce]
+embeddings_ms = 20
+systemone_ms = 20
+
+[power]
+upower = true
+hwmon = true
+spill_workers = []              # remote worker ids; empty stays local
+
+# Example remote worker. The same loomd binary can run on that server.
+# [[worker]]
+# id = "remote-t630"
+# kind = "remote_http"
+# endpoint = "http://t630.example:8080"
+# trust = "lan"                   # lan | wireguard | hosted
+# auth_env = "LOOM_REMOTE_T630_TOKEN"
+# health_path = "/health"
+# models = ["gemma"]
+
+[response_cache]
+exact = true
+semantic = false
+
+[flight_recorder]
+enabled = true
+sink = "sqlite"
+
+[batch]
+enabled = false
+credit_budget = 0
+```
+
+A speculative worker may set `speculation_profile = "xdna-suffix"`, `"mtp"`, `"eagle3"`, `"dflash2"`, or `"ngram-cache"`.
+
 ---
 
 ## 5. Cargo Workspace Layout
@@ -249,14 +396,17 @@ slot_class = "primary"
 | Crate | Responsibility | Purity / Hot-Path |
 | :--- | :--- | :--- |
 | `loom-core` | `PrefixKey`, `SlotId`, `WorkerId`, `SlotClass`, `NpuPriority`, `RouteDecision`, `Clock` trait | Pure |
-| `loom-radix` | Compressed BLAKE3 prefix radix tree, protected-slot LRU, bounded-load consistent ring | Pure |
-| `loom-wire` | Zero-alloc JSON field scanner, `writev` payload splicer, `memchr2` SSE framer, slab pool | Pure ($0$-alloc tested) |
+| `loom-radix` | Compressed BLAKE3 prefix radix tree, protected-slot LRU, bounded-load consistent ring, M5 stuck-loop hashes | Pure |
+| `loom-wire` | Zero-alloc JSON field scanner, `writev` payload splicer, `memchr2` SSE framer, slab pool, M5 canonicalize, M6 cloud `cache_control` splice | Pure ($0$-alloc tested) |
 | `loom-arbiter` | `NpuLeaseManager`, P0/P1/P2 priority queues, `.xclbin` owner handoff, AC/battery power policy | Core scheduler |
-| `loom-spec` | Adaptive-$K$ speculative state machine, suffix-automaton prompt lookup, `libllama` FFI bridge | Hot-path |
-| `loom-backend` | `Backend` trait: `LlamaServerHttp` (UDS/TCP $+$ `/slots` checkpointing), `FlmSystemOne`, `LocalSpecWorker`, `XdnaSidecar` | I/O |
-| `loom-metrics` | `quanta` TSC timers, HDR histograms, Prometheus `/metrics` exporter | Observability |
-| `loomd` | `hyper` 1.x HTTP/1.1 $+$ HTTP/2 server, OpenAI, Anthropic, `/v1/systemone`, `/v1/npu/lease`, SIGHUP reload | Binary |
-| `loomctl` | CLI: `status`, `slots`, `spill-list`, `evict`, `npu`, `leases`, `replay-trace`, `bench` | Binary |
+| `loom-spec` | Adaptive-$K$ speculative state machine, suffix-automaton prompt lookup, `libllama` FFI bridge, M5 speculation profiles | Hot-path |
+| `loom-backend` | `Backend` trait: `LlamaServerHttp` (UDS/TCP $+$ `/slots` checkpointing), `FlmSystemOne`, `LocalSpecWorker`, `XdnaSidecar`, `RemoteHttp`, M7 batch adapters | I/O |
+| `loom-metrics` | `quanta` TSC timers, HDR histograms, Prometheus `/metrics` exporter, M6 flight-recorder flush | Observability |
+| `loom-scrub` | Compiled Aho-Corasick plus regex redaction, session token map, bounded reverse SSE rewrite | Cloud path only |
+| `loomd` | `hyper` 1.x HTTP/1.1 $+$ HTTP/2 server, OpenAI, Anthropic, `/v1/systemone`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions`, `/v1/npu/lease`, SIGHUP reload | Binary |
+| `loomctl` | CLI: `status`, `slots`, `spill-list`, `evict`, `npu`, `leases`, `replay-trace`, `prewarm`, `replay`, `bench` | Binary |
+
+`loom-memguard` stays inside `loomd`. It is not a workspace crate.
 
 ---
 
@@ -274,6 +424,14 @@ Every metric uses `quanta` TSC timestamps and in-process HDR histograms (3 signi
 | `ttft_p99_speedup` | Time-to-first-token on interleaved main\$+\$subagent trace vs. raw `llama-server` | $5\times\text{--}20\times$ reduction on primary turns |
 | `spill_restore_ms` | `/slots?action=restore` latency for $50\text{k}$-token KV cache on `tmpfs` / NVMe | $< 400\text{ ms}$ (vs. $> 4\text{ s}$ re-prefill) |
 | `spec_decode_tok_s` | Verified tok/s on $31\text{B}\text{--}70\text{B}$ target (`ROCm0`/`Vulkan0`) $+$ $1.7\text{B}\text{--}4\text{B}$ draft (`XDNA0`) | $\ge 1.3\times\text{--}2.2\times$ on code-edit bench |
+| `canonicalize_us` | Tool-key sort plus timestamp pin on a 50k-token request | $< 200\ \mu\text{s}$ p99, slab-bounded |
+| `prewarm_restore_ms` | Cold session restore from `repo-<hash>.bin` | $< 1\text{ s}$ |
+| `autorouter_ms` | One SystemOne `choice` plus `score` on the latest turn | $\sim 100\text{ ms}$ |
+| `scrub_roundtrip` | Secret replaced outbound and restored inbound | exact match on the local fixture |
+| `coalesce_batch` | Burst of embedding or SystemOne calls inside the window | one upstream batch |
+| `response_cache_hit_us` | Exact BLAKE3 hit on a deterministic call | $0$ model tokens, $< 1\text{ ms}$ |
+| `flight_record_allocs` | Hot-path telemetry push | $0$ heap allocs on the SSE path |
+| `cloud_fallback_header` | Metered or budget degrade | `X-Loom-Fallback-Reason` set |
 
 ---
 
@@ -284,6 +442,24 @@ Every metric uses `quanta` TSC timestamps and in-process HDR histograms (3 signi
 | **M1 (Weekend 1)** | `loom-wire` zero-alloc scanner $+$ `writev` splicer $+$ `loomd` OpenAI passthrough $+$ thin `/v1/systemone` passthrough to `flm serve` (with `X-Loom-Device` header) $+$ counting-allocator SSE test | $0$ heap allocations per SSE chunk; `router_ingress_us` $< 150\ \mu\text{s}$ p99 on $50\text{k}$-token payload; **`file-golem` and `fs-guard` unblocked immediately via `/v1/systemone`** |
 | **M2 (Weekend 2)** | `loom-radix` BLAKE3 radix tree $+$ protected primary vs. ephemeral slots $+$ `id_slot` pinning $+$ `OpenCode` trace replay bench | $> 92\%$ KV cache reuse on recorded interleaved coding $+$ subagent trace |
 | **M3 (Weekend 3)** | `tmpfs`/NVMe `/slots` cold-spill checkpointing $+$ `loom-arbiter` (`NpuLeaseManager`, P0/P1/P2 queues, AC/battery fallback, `loomctl npu`) $+$ Anthropic `/v1/messages` translation | Seamless spill/restore of $50\text{k}$-token session; concurrent `file-golem` $+$ `fs-guard` $+$ `flm` fallback runs with $0$ XRT `-EBUSY` failures |
-| **M4 (Coupled to `ggml-xdna` P3b)** | `loom-spec` in-process FFI worker (`XDNA0` draft $+$ `ROCm0`/`Vulkan0` target) wired into `loom-arbiter` handoff $+$ adaptive $K$ $+$ suffix-automaton lookup | Measurable wall-clock tok/s speedup with greedy-match output parity while `file-golem` cleanly defers on battery or spills to `Vulkan0` on AC |
+| **M4 (Coupled to `ggml-xdna` P3b)** | `loom-spec` in-process FFI worker (`XDNA0` draft $+$ `ROCm0`/`Vulkan0` target) wired into `loom-arbiter` handoff $+$ adaptive $K$ $+$ suffix-automaton lookup | Measurable wall-clock tok/s speedup on the code-edit bench while `file-golem` cleanly defers on battery or spills to `Vulkan0` on AC. Exact greedy-match is recorded when it happens; remaining hairline-tie splits stay in llama.cpp `bd-ywc` |
+| **M5** | KV canonicalization, repo prewarm, unified-KV coordination, `auto` / `auto-code` local cascade, stuck-loop breaker, local AI bus, micro-batch coalescing, pluggable speculation profiles | Canonicalize stays slab-bounded; prewarm restore $< 1\text{ s}$; `auto` local cascade stays config-driven; embeddings and SystemOne share arbiter plus memguard; missing speculation backends fail closed |
+| **M6** | `loom-scrub`, Anthropic `cache_control` splice, metered/budget degrade, power/thermal policy, config-driven remote workers, exact plus optional semantic cache, flight recorder, `loomctl replay` | Local SSE path stays 0-alloc; cloud round-trip redaction restores exactly; an unreachable remote falls back locally; replay reads the flight-recorder schema |
+| **M7** | Batch adapters for Colab-style credit runtimes: submit, poll, fetch | Interactive chat stays off the batch lane; batch stays disabled and `credit_budget` stays 0 until opted in |
 
-**Upstream PR Targets:** `llama.cpp` (`/slots` save/restore edge cases, `id_slot` interaction with `/v1/chat/completions`, `ggml-xdna` dynamic backend hooks), `hyper` / `bytes` zero-copy buffer ergonomics, `FastFlowLM` clean XRT hardware-context release API.
+M1 and M2 stay the original tight deliverables. `loom-arbiter` and `loom-memguard` remain M3 prerequisites for later tracks. They are not M1/M2 scope. Finish the deferred M3 follow-ups and live M2/M3 gates before starting M5.
+
+**Upstream PR Targets:** `llama.cpp` (`/slots` save/restore edge cases, `id_slot` interaction with `/v1/chat/completions`, `ggml-xdna` dynamic backend hooks, `--kv-unified` / `--cache-idle-slots` interaction with `/slots`), `hyper` / `bytes` zero-copy buffer ergonomics, `FastFlowLM` clean XRT hardware-context release API.
+
+---
+
+## 8. Non-Goals
+
+`loomd` routes inference. It does not absorb:
+
+* vector databases or embedding indexes
+* RAG chunking or document stores
+* agent execution loops
+* MCP tool execution
+
+Those stay in WarTable, `hypr-agentd`, and the coding clients. Loom may fingerprint prompts, pin slots, redact cloud egress, forward to a configured remote worker, submit a batch job, and record telemetry. It does not become the agent runtime or a notebook IDE.

@@ -21,3 +21,5 @@ Forward upstream `Bytes` chunks straight to the downstream socket. Scan only for
 A dedicated integration test installs a counting `#[global_allocator]` and asserts **0 heap allocations per forwarded SSE chunk** after connection and slab warmup.
 
 Acceptance targets for this path are in [observability.md](observability.md): `router_ingress_us` under 150 µs p99 on a 50k-token payload, and `sse_passthrough_us` under 20 µs p99 with 0 heap allocations.
+
+M5 adds a slab-bounded canonicalize pass before radix hashing: deterministic tool-definition key order, and session-stable pins for volatile top-of-prompt timestamps. M6 may splice Anthropic `cache_control` breakpoints on outbound cloud requests. Neither change relaxes the 0-alloc SSE rule on local passthrough. Cloud redaction uses bounded pooled buffers on the `loom-scrub` path only.

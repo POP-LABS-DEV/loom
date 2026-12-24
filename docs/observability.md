@@ -12,9 +12,17 @@ Every metric uses `quanta` TSC timestamps and in-process HDR histograms (3 signi
 | `ttft_p99_speedup` | Time-to-first-token on interleaved main+subagent trace vs. raw `llama-server` | 5×–20× reduction on primary turns |
 | `spill_restore_ms` | `/slots?action=restore` latency for 50k-token KV cache on `tmpfs` / NVMe | < 400 ms (vs. > 4 s re-prefill) |
 | `spec_decode_tok_s` | Verified tok/s on 31B–70B target (`ROCm0`/`Vulkan0`) + 1.7B–4B draft (`XDNA0`) | ≥ 1.3×–2.2× on code-edit bench |
+| `canonicalize_us` | Tool-key sort plus timestamp pin on a 50k-token request | < 200 µs p99, slab-bounded |
+| `prewarm_restore_ms` | Cold session restore from `repo-<hash>.bin` | < 1 s |
+| `autorouter_ms` | One SystemOne `choice` plus `score` on the latest turn | about 100 ms |
+| `scrub_roundtrip` | Secret replaced outbound and restored inbound | exact match on the local fixture |
+| `coalesce_batch` | Burst of embedding or SystemOne calls inside the window | one upstream batch |
+| `response_cache_hit_us` | Exact BLAKE3 hit on a deterministic call | 0 model tokens, < 1 ms |
+| `flight_record_allocs` | Hot-path telemetry push | 0 heap allocs on the SSE path |
+| `cloud_fallback_header` | Metered or budget degrade | `X-Loom-Fallback-Reason` set |
 
-`loomctl` commands named by the spec are `status`, `slots`, `spill-list`, `evict`, `npu`, `leases`, `replay-trace`, and `bench`.
+`loomctl` commands named by the spec are `status`, `slots`, `spill-list`, `evict`, `npu`, `leases`, `replay-trace`, `prewarm`, `replay`, and `bench`.
 
-Response headers `X-Loom-Device` and `X-Loom-Fallback-Reason` are part of the same observability contract. See [npu-arbiter.md](npu-arbiter.md).
+Response headers `X-Loom-Device` and `X-Loom-Fallback-Reason` are part of the same observability contract. Later fallback reasons include `remote_unreachable`, `metered_network`, and `cloud_budget`. See [npu-arbiter.md](npu-arbiter.md).
 
 When Layer 3 `loom-memguard` lands, the memory-governance spec also requires Prometheus `loom_memory_pressure_stage` and HTTP `503` plus `X-Loom-Memory-Pressure: stage2` on rejected large model loads. Those signals are owned by `loomd` and consumed by `px13-mem` profiles.
