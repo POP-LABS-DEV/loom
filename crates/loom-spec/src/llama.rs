@@ -532,7 +532,11 @@ impl LlamaEngine {
 fn uses_llama_draft(profile: SpeculationProfile) -> bool {
     matches!(
         profile,
-        SpeculationProfile::Mtp | SpeculationProfile::Eagle3 | SpeculationProfile::Dflash2
+        SpeculationProfile::Mtp
+            | SpeculationProfile::Eagle3
+            | SpeculationProfile::Dflash2
+            | SpeculationProfile::Dspark
+            | SpeculationProfile::Lilicorr
     )
 }
 

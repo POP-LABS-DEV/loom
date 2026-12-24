@@ -476,6 +476,8 @@ pub enum SpeculationProfile {
     Mtp,
     Eagle3,
     Dflash2,
+    Dspark,
+    Lilicorr,
     NgramCache,
 }
 
@@ -486,6 +488,8 @@ impl SpeculationProfile {
             Self::Mtp => "mtp",
             Self::Eagle3 => "eagle3",
             Self::Dflash2 => "dflash2",
+            Self::Dspark => "dspark",
+            Self::Lilicorr => "lilicorr",
             Self::NgramCache => "ngram-cache",
         }
     }
@@ -493,12 +497,21 @@ impl SpeculationProfile {
     pub fn is_available(self) -> bool {
         matches!(
             self,
-            Self::XdnaSuffix | Self::Mtp | Self::Eagle3 | Self::Dflash2 | Self::NgramCache
+            Self::XdnaSuffix
+                | Self::Mtp
+                | Self::Eagle3
+                | Self::Dflash2
+                | Self::Dspark
+                | Self::Lilicorr
+                | Self::NgramCache
         )
     }
 
     pub fn uses_llama_draft(self) -> bool {
-        matches!(self, Self::Mtp | Self::Eagle3 | Self::Dflash2)
+        matches!(
+            self,
+            Self::Mtp | Self::Eagle3 | Self::Dflash2 | Self::Dspark | Self::Lilicorr
+        )
     }
 }
 
@@ -1624,6 +1637,8 @@ mod tests {
             ("mtp", SpeculationProfile::Mtp),
             ("eagle3", SpeculationProfile::Eagle3),
             ("dflash2", SpeculationProfile::Dflash2),
+            ("dspark", SpeculationProfile::Dspark),
+            ("lilicorr", SpeculationProfile::Lilicorr),
             ("ngram-cache", SpeculationProfile::NgramCache),
         ] {
             let cfg = Config::from_toml_str(&format!(

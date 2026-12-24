@@ -173,6 +173,12 @@ static const char * spec_type_name(const char * profile) {
     if (strcmp(profile, "dflash2") == 0) {
         return "draft-dflash2";
     }
+    if (strcmp(profile, "dspark") == 0) {
+        return "draft-dspark";
+    }
+    if (strcmp(profile, "lilicorr") == 0) {
+        return "draft-lilicorr";
+    }
     return nullptr;
 }
 
@@ -354,8 +360,11 @@ loom_speculative * loom_speculative_open(const loom_speculative_config * cfg, ch
         const auto inferred = common_speculative_types_from_gguf(cfg->draft_model);
         if (!inferred.empty()) {
             const auto wanted = ctx->params.speculative.types.front();
-            const bool dflash_family = wanted == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2
-                && inferred.front() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+            const bool dflash_family = inferred.front() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
+                && (wanted == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
+                    || wanted == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2
+                    || wanted == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
+                    || wanted == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR);
             if (inferred.front() != wanted && !dflash_family) {
                 set_err(err, err_len, "draft GGUF type does not match speculation_profile");
                 loom_speculative_close(ctx);
