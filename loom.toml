@@ -51,6 +51,10 @@ matches = 3
 policy = "hint"
 escalate_worker = ""
 
+[coalesce]
+embeddings_ms = 20
+systemone_ms = 20
+
 [radix]
 primary_token_threshold = 8192
 ephemeral_max_tokens = 256

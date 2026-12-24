@@ -767,6 +767,370 @@ async fn missing_rerank_worker_returns_clear_error() {
     );
 }
 
+#[tokio::test]
+async fn coalesce_bursts_embeddings_without_holding_chat() {
+    let embed_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let embed = spawn_embed_batch_mock(Arc::clone(&embed_hits)).await;
+    let chat = spawn_labeled_mock("chat").await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let window_ms = 80u64;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [coalesce]
+        embeddings_ms = {window_ms}
+        systemone_ms = {window_ms}
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        models = ["gemma"]
+
+        [[worker]]
+        id = "gpu-embed-8b"
+        kind = "llama_server_http"
+        endpoint = "http://{embed}"
+        models = ["embed"]
+
+        [[route]]
+        name = "embeddings"
+        match_path = "/v1/embeddings"
+        target_worker = "gpu-embed-8b"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let chat_fut = async {
+        let started = std::time::Instant::now();
+        let resp = http_post(
+            loom_addr,
+            "/v1/chat/completions",
+            r#"{"model":"gemma","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await;
+        (resp, started.elapsed())
+    };
+    let embed_fut = |input: &'static str| async move {
+        let started = std::time::Instant::now();
+        let resp = http_post(
+            loom_addr,
+            "/v1/embeddings",
+            &format!(r#"{{"model":"embed","input":"{input}"}}"#),
+        )
+        .await;
+        (resp, started.elapsed())
+    };
+    let ((chat_resp, chat_elapsed), (ra, ea), (rb, eb), (rc, ec)) = tokio::join!(
+        chat_fut,
+        embed_fut("one"),
+        embed_fut("two"),
+        embed_fut("three")
+    );
+    let chat_ms = chat_elapsed.as_millis();
+    assert!(chat_resp.contains("chat"), "{chat_resp}");
+    assert!(
+        chat_ms < u128::from(window_ms),
+        "chat should not wait out the embeddings coalesce window: {chat_ms} ms"
+    );
+    assert!(ra.contains("200"), "{ra}");
+    assert!(rb.contains("200"), "{rb}");
+    assert!(rc.contains("200"), "{rc}");
+    for (label, elapsed) in [("one", ea), ("two", eb), ("three", ec)] {
+        assert!(
+            elapsed.as_millis() >= u128::from(window_ms.saturating_sub(15)),
+            "embedding {label} should wait out the coalesce window: {} ms",
+            elapsed.as_millis()
+        );
+    }
+    let hits = embed_hits.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        hits, 1,
+        "burst should become one upstream embeddings batch; hits={hits} a={ra} b={rb} c={rc}"
+    );
+}
+
+#[tokio::test]
+async fn coalesce_lone_embedding_waits_no_longer_than_window() {
+    let embed_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let embed = spawn_embed_batch_mock(Arc::clone(&embed_hits)).await;
+    let chat = spawn_labeled_mock("chat").await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let window_ms = 60u64;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [coalesce]
+        embeddings_ms = {window_ms}
+        systemone_ms = {window_ms}
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        models = ["gemma"]
+
+        [[worker]]
+        id = "gpu-embed-8b"
+        kind = "llama_server_http"
+        endpoint = "http://{embed}"
+        models = ["embed"]
+
+        [[route]]
+        name = "embeddings"
+        match_path = "/v1/embeddings"
+        target_worker = "gpu-embed-8b"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let started = std::time::Instant::now();
+    let resp = http_post(
+        loom_addr,
+        "/v1/embeddings",
+        r#"{"model":"embed","input":"solo"}"#,
+    )
+    .await;
+    let elapsed = started.elapsed().as_millis();
+    assert!(resp.contains("200"), "{resp}");
+    assert!(
+        elapsed >= u128::from(window_ms.saturating_sub(15)),
+        "lone embedding returned before the window: {elapsed} ms"
+    );
+    assert!(
+        elapsed < u128::from(window_ms) + 120,
+        "lone embedding waited longer than the window: {elapsed} ms"
+    );
+    assert_eq!(embed_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn coalesce_bursts_systemone_into_one_batch() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let systemone = spawn_systemone_batch_mock(Arc::clone(&hits)).await;
+    let chat = spawn_labeled_mock("chat").await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [coalesce]
+        embeddings_ms = 50
+        systemone_ms = 50
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        models = ["gemma"]
+
+        [[worker]]
+        id = "npu-systemone"
+        kind = "flm_systemone_http"
+        endpoint = "http://{systemone}"
+
+        [[route]]
+        name = "systemone-gateway"
+        match_path = "/v1/systemone"
+        protocol = "systemone"
+        target_worker = "npu-systemone"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let a = http_post(loom_addr, "/v1/systemone", r#"{"state":"one"}"#);
+    let b = http_post(loom_addr, "/v1/systemone", r#"{"state":"two"}"#);
+    let c = http_post(loom_addr, "/v1/systemone", r#"{"state":"three"}"#);
+    let (ra, rb, rc) = tokio::join!(a, b, c);
+    assert!(ra.contains("200"), "{ra}");
+    assert!(rb.contains("200"), "{rb}");
+    assert!(rc.contains("200"), "{rc}");
+    assert!(ra.contains("one"), "{ra}");
+    assert!(rb.contains("two"), "{rb}");
+    assert!(rc.contains("three"), "{rc}");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "systemone burst should become one upstream batch"
+    );
+}
+
+async fn spawn_embed_batch_mock(hits: Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut stream).await;
+                if req.starts_with("POST ") {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body_text).unwrap_or(serde_json::json!({}));
+                let count = match parsed.get("input") {
+                    Some(serde_json::Value::Array(items)) => items.len(),
+                    Some(_) => 1,
+                    None => 0,
+                };
+                let data: Vec<_> = (0..count)
+                    .map(|idx| {
+                        let label = match parsed.get("input") {
+                            Some(serde_json::Value::Array(items)) => items.get(idx).cloned(),
+                            Some(other) => Some(other.clone()),
+                            None => None,
+                        };
+                        serde_json::json!({"object":"embedding","index": idx, "embedding":[0.1], "label": label})
+                    })
+                    .collect();
+                let body = serde_json::json!({"object":"list","data": data}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_systemone_batch_mock(hits: Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut stream).await;
+                if req.starts_with("POST ") {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body_text).unwrap_or(serde_json::json!({}));
+                let body = if let Some(requests) =
+                    parsed.get("requests").and_then(|item| item.as_array())
+                {
+                    let responses: Vec<_> = requests
+                        .iter()
+                        .map(|item| {
+                            serde_json::json!({
+                                "answer": item.get("state").cloned().unwrap_or(serde_json::json!("ok"))
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({ "responses": responses }).to_string()
+                } else {
+                    serde_json::json!({
+                        "answer": parsed.get("state").cloned().unwrap_or(serde_json::json!("ok"))
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if buf.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 async fn spawn_labeled_mock(label: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

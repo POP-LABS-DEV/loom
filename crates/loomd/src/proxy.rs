@@ -1,4 +1,5 @@
 use crate::anthropic::{AnthropicSseTranslator, request_to_openai, response_to_anthropic};
+use crate::coalesce::{CoalesceKind, Coalescer};
 use crate::memguard::MemGuard;
 use crate::supervisor::{InflightGuard, Supervisor, SupervisorError};
 use bytes::Bytes;
@@ -57,6 +58,7 @@ pub struct Proxy {
     pub spec_workers: Arc<HashMap<String, Arc<SpecWorker>>>,
     pub supervisor: Arc<Supervisor>,
     pub stuck_loops: Arc<Mutex<StuckLoopDetector>>,
+    pub coalescer: Arc<Coalescer>,
 }
 
 impl Proxy {
@@ -391,6 +393,35 @@ impl Proxy {
             self.metrics.record_systemone_route(start);
         }
         self.metrics.record_ingress(start);
+
+        if let Some(kind) = coalesce_kind(&path, decision.protocol) {
+            let window = match kind {
+                CoalesceKind::Embeddings => config.coalesce.embeddings_ms,
+                CoalesceKind::Systemone => config.coalesce.systemone_ms,
+            };
+            return match self
+                .coalescer
+                .submit(
+                    kind,
+                    window,
+                    worker.clone(),
+                    upstream_path.clone(),
+                    upstream_body,
+                )
+                .await
+            {
+                Ok(bytes) => {
+                    let mut response = bytes_response(StatusCode::OK, "application/json", bytes);
+                    stamp_loom_headers(
+                        response.headers_mut(),
+                        worker.device_header(),
+                        fallback_reason,
+                    );
+                    response
+                }
+                Err(err) => text_response(StatusCode::BAD_GATEWAY, err),
+            };
+        }
 
         if worker.kind == WorkerKind::LocalSpecFfi {
             return self
@@ -1031,6 +1062,16 @@ fn notify_stuck_loop(session: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+fn coalesce_kind(path: &str, protocol: RouteProtocol) -> Option<CoalesceKind> {
+    if path == "/v1/embeddings" {
+        Some(CoalesceKind::Embeddings)
+    } else if protocol == RouteProtocol::Systemone || path == "/v1/systemone" {
+        Some(CoalesceKind::Systemone)
+    } else {
+        None
+    }
 }
 
 fn is_ai_bus_path(path: &str) -> bool {

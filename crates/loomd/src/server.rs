@@ -151,7 +151,7 @@ impl Daemon {
         let config = Arc::new(RwLock::new(config));
         Ok(Self {
             proxy: Proxy {
-                client: http,
+                client: http.clone(),
                 slabs,
                 metrics,
                 schedulers,
@@ -161,6 +161,7 @@ impl Daemon {
                 spec_workers,
                 supervisor,
                 stuck_loops: Arc::new(Mutex::new(loom_radix::StuckLoopDetector::new())),
+                coalescer: Arc::new(crate::coalesce::Coalescer::new(http.clone())),
                 config: Arc::clone(&config),
             },
             config,

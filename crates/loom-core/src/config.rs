@@ -59,6 +59,29 @@ pub struct Config {
     pub autorouter: AutorouterConfig,
     #[serde(default)]
     pub stuck_loop: StuckLoopConfig,
+    #[serde(default)]
+    pub coalesce: CoalesceConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CoalesceConfig {
+    #[serde(default = "default_coalesce_ms")]
+    pub embeddings_ms: u64,
+    #[serde(default = "default_coalesce_ms")]
+    pub systemone_ms: u64,
+}
+
+impl Default for CoalesceConfig {
+    fn default() -> Self {
+        Self {
+            embeddings_ms: default_coalesce_ms(),
+            systemone_ms: default_coalesce_ms(),
+        }
+    }
+}
+
+fn default_coalesce_ms() -> u64 {
+    20
 }
 
 #[derive(Clone, Debug, Deserialize)]
