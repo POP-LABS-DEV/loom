@@ -157,13 +157,13 @@ All NPU consumers declare a priority class (or acquire an explicit lease via `PO
 | :--- | :--- | :--- | :--- |
 | **P0** | `realtime` | Voxtype Whisper encoder (`libxdna`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to `Vulkan0` (`RADV`, $< 5\text{ ms}$ init) if P1 is mid-decode burst. |
 | **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is drafting a $32\text{B}\text{--}70\text{B}$ session, concurrent `fs-guard` `/v1/systemone` calls transparently route to a warm `Vulkan0` or remote `kev-4b` fallback so zero NPU context swap occurs. |
-| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle. When P0/P1 holds the lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
+| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including a leftover owner with `inflight=0`. When P0/P1 holds the lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
 
 #### Clean XRT Context Handoff & Power-Source Policy
 
 1. **Exclusive `.xclbin` Ownership:** `NpuLeaseManager` tracks the currently active `xclbin_owner` (`FlmSystemOne` vs. `GgmlXdnaSpec` vs. `IronWhisper`). Before transitioning owners:
    * Drain in-flight requests on the outgoing owner (bounded by `handoff_drain_ms`, default $500\text{ ms}$).
-   * Trigger explicit context release (e.g., `flm` unload API / idle-TTL expiry or `ggml-xdna` context release) and verify `/dev/accel/accel0` refcount drops before granting the incoming lease.
+   * Trigger explicit context release (e.g., `flm` unload API / idle-TTL expiry or `ggml-xdna` context release) and verify loom-managed `/dev/accel/accel0` holders have released before granting the incoming lease. Unmanaged openers such as voxtype do not keep a leftover loom owner pinned. An idle leftover owner with `inflight=0` yields to P1 or P2 without waiting for `flm_idle_unload_s`.
 2. **Power-Aware Fallback (`/sys/class/power_supply/AC*/online`):**
    * **On Battery (`AC == 0`):** Prefer deferring `P2 background` `/v1/systemone` jobs until `XDNA0` is free rather than waking the 8060S GPU rail ($50\text{--}65\text{ W}$ vs. $\sim 2\text{--}6\text{ W}$ on NPU).
    * **On AC Power (`AC == 1`):** Immediately spill overflowing `/v1/systemone` requests to a separate `Vulkan0` (`RADV`) worker or secondary server (`kev-4b` on ROCm) so background queues never stall.

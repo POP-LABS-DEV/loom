@@ -10,7 +10,7 @@ All NPU consumers declare a priority class, or acquire an explicit lease via `PO
 | --- | --- | --- | --- |
 | **P0** | `realtime` | Voxtype Whisper encoder (`libxdna`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to `Vulkan0` (`RADV`, under 5 ms init) if P1 is mid-decode burst. |
 | **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is drafting a 32B–70B session, concurrent `fs-guard` `/v1/systemone` calls transparently route to a warm `Vulkan0` or remote `kev-4b` fallback so zero NPU context swap occurs. |
-| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle. When P0/P1 holds the lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
+| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including when a previous owner string is still recorded with `inflight=0`. When P0/P1 holds an in-flight lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
 
 ## Clean XRT context handoff
 
@@ -18,9 +18,9 @@ All NPU consumers declare a priority class, or acquire an explicit lease via `PO
 
 1. Drain in-flight requests on the outgoing owner, bounded by `handoff_drain_ms` (default 500 ms).
 2. Trigger explicit context release (for example the `flm` unload API, idle-TTL expiry, or `ggml-xdna` context release).
-3. Verify `/dev/accel/accel0` refcount drops before granting the incoming lease.
+3. Verify loom-managed `/dev/accel/accel0` holders have released before granting the incoming lease. Unmanaged openers such as voxtype do not keep a leftover loom owner pinned.
 
-If the current owner is idle, a different P1 owner can take the device without waiting for `flm_idle_unload_s`. The arbiter drains in-flight work, runs the release hook, and refuses the new lease while the device still looks busy.
+If the current owner is idle, a different owner can take the device without waiting for `flm_idle_unload_s`. The arbiter drains in-flight work, runs the release hook, and refuses the new lease while a loom-managed process such as `flm` still holds the device. After `flm_idle_unload_s`, idle release clears the owner even if an unmanaged process still has `/dev/accel/accel0` open.
 
 Exclusive `.xclbin` ownership is required because two processes can share the 6×8 AIE2P tile array only when they load the same `.xclbin` UUID. A different UUID fails with `-EBUSY`.
 

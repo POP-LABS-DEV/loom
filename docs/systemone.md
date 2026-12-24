@@ -14,7 +14,7 @@ A request `model` selects the worker that owns that name or alias. A `/v1/system
 
 `kev-4b` is a GPU GGUF today. It is the SystemOne fallback, not a chat model. git-guard keeps `[llm] enabled = false` until kev runs on the NPU.
 
-On this laptop `gpu-kev` stays `loadable = false`. A busy NPU still selects that fallback worker, and `loomd` then refuses the load. Fallback stays configured and documented; it does not serve kev until that worker is enabled. A down `flm` process does not fall back to kev.
+On this laptop `gpu-kev` stays `loadable = false`. A busy NPU still selects that fallback worker, and `loomd` then refuses the load. An idle leftover `ggml-xdna` owner with no in-flight work does not count as busy: background SystemOne hands off to `npu-systemone`. Fallback stays configured and documented; it does not serve kev until that worker is enabled. A down `flm` process does not fall back to kev.
 
 ## Chat and embeddings
 
