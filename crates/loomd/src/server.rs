@@ -92,10 +92,12 @@ impl Daemon {
             let specs = Arc::clone(&spec_workers);
             let hook_config = config.clone();
             let hook_http = http.clone();
+            let hook_supervisor = Arc::clone(&supervisor);
             arbiter.set_release_hook(Arc::new(move |owner| {
                 let specs = Arc::clone(&specs);
                 let hook_config = hook_config.clone();
                 let hook_http = hook_http.clone();
+                let hook_supervisor = Arc::clone(&hook_supervisor);
                 Box::pin(async move {
                     for worker in &hook_config.worker {
                         if worker.owner() != owner {
@@ -105,6 +107,15 @@ impl Daemon {
                             if let Some(spec) = specs.get(&worker.id) {
                                 spec.unload();
                             }
+                            hook_supervisor
+                                .unload(&worker.id)
+                                .await
+                                .map_err(|err| err.to_string())?;
+                        } else if worker.supervised() {
+                            hook_supervisor
+                                .unload(&worker.id)
+                                .await
+                                .map_err(|err| err.to_string())?;
                         } else if let Some(path) = worker.unload_path.as_deref() {
                             post_path(&hook_http, worker, path, Bytes::from_static(b"{}"))
                                 .await

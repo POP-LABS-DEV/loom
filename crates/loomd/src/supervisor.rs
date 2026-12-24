@@ -4,6 +4,8 @@ use loom_backend::{HttpClient, join_uri};
 use loom_core::{Config, WorkerConfig, WorkerKind};
 use loom_spec::SpecWorker;
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -483,10 +485,14 @@ impl Supervisor {
             && worker.kind != WorkerKind::LocalSpecFfi
             && self.health_ok(worker).await
         {
-            warn!(
-                worker = %worker_id,
-                "unload requested for adopted backend with no child handle"
-            );
+            if stop_adopted_backend(worker).await {
+                info!(worker = %worker_id, "stopped adopted backend");
+            } else {
+                warn!(
+                    worker = %worker_id,
+                    "unload requested for adopted backend with no child handle"
+                );
+            }
         }
         let mut inner = self.lock();
         if let Some(slot) = inner.slots.get_mut(worker_id) {
@@ -553,4 +559,116 @@ async fn probe(client: &HttpClient, endpoint: &str, path: &str) -> Probe {
         }
         Err(_) => Probe::Down,
     }
+}
+
+async fn stop_adopted_backend(worker: &WorkerConfig) -> bool {
+    let Some(port) = endpoint_port(worker.endpoint.as_deref()) else {
+        return false;
+    };
+    let pids = listener_pids(port);
+    if pids.is_empty() {
+        return false;
+    }
+    let binary = worker
+        .command
+        .first()
+        .and_then(|cmd| Path::new(cmd).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let mut stopped = false;
+    for pid in pids {
+        if !pid_matches_worker(pid, binary, worker.kind) {
+            continue;
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+            stopped = true;
+        }
+    }
+    stopped
+}
+
+fn endpoint_port(endpoint: Option<&str>) -> Option<u16> {
+    let endpoint = endpoint?;
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))?;
+    let hostport = rest.split('/').next()?;
+    hostport.rsplit_once(':')?.1.parse().ok()
+}
+
+fn listener_pids(port: u16) -> Vec<u32> {
+    let mut inodes = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = fs::read_to_string(table) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            let Some((_, port_hex)) = cols[1].rsplit_once(':') else {
+                continue;
+            };
+            let Ok(found) = u16::from_str_radix(port_hex, 16) else {
+                continue;
+            };
+            if found == port && cols[3] == "0A" {
+                inodes.push(cols[9].to_string());
+            }
+        }
+    }
+    let mut pids = Vec::new();
+    let Ok(proc) = fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in proc.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(fd_dir) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let target = target.to_string_lossy();
+            if inodes
+                .iter()
+                .any(|inode| target == format!("socket:[{inode}]"))
+            {
+                pids.push(pid);
+                break;
+            }
+        }
+    }
+    pids
+}
+
+fn pid_matches_worker(pid: u32, binary: &str, kind: loom_core::WorkerKind) -> bool {
+    let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&cmd).replace('\0', " ");
+    if !binary.is_empty() && text.contains(binary) {
+        return true;
+    }
+    matches!(kind, loom_core::WorkerKind::FlmSystemoneHttp) && text.contains("flm")
 }

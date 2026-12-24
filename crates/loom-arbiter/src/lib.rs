@@ -415,6 +415,7 @@ fn count_device_openers(device_path: &str) -> u32 {
     let Ok(proc) = fs::read_dir("/proc") else {
         return 0;
     };
+    let self_pid = std::process::id().to_string();
     let mut count = 0u32;
     for entry in proc.flatten() {
         let name = entry.file_name();
@@ -422,6 +423,12 @@ fn count_device_openers(device_path: &str) -> u32 {
             continue;
         };
         if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        // ggml-xdna keeps /dev/accel/accel0 open in loomd after the draft
+        // model is unloaded. Those leftover fds are not an exclusive xclbin
+        // owner; another process such as flm can still load.
+        if pid == self_pid {
             continue;
         }
         let fd_dir = entry.path().join("fd");
