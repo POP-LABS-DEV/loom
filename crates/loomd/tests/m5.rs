@@ -1203,7 +1203,67 @@ async fn ngram_cache_serves_while_npu_lease_is_held() {
 }
 
 #[tokio::test]
-async fn missing_speculation_profile_fails_closed() {
+async fn mock_speculation_profiles_generate() {
+    for (profile, model) in [
+        ("mtp", "mtp-spec"),
+        ("eagle3", "eagle-spec"),
+        ("dflash2", "dflash-spec"),
+    ] {
+        let loom_addr = free_addr().await;
+        let metrics_addr = free_addr().await;
+        let cfg = format!(
+            r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://127.0.0.1:9"
+
+        [[worker]]
+        id = "hybrid-spec"
+        kind = "local_spec_ffi"
+        engine = "mock"
+        speculation_profile = "{profile}"
+        models = ["{model}"]
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+        );
+        let config = Config::from_toml_str(&cfg).unwrap();
+        let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+        tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            async move {
+                let _ = daemon.run().await;
+            }
+        });
+        wait_health(loom_addr).await;
+
+        let resp = http_post(
+            loom_addr,
+            "/v1/chat/completions",
+            &format!(
+                r#"{{"model":"{model}","max_tokens":8,"messages":[{{"role":"user","content":"hi"}}]}}"#
+            ),
+        )
+        .await;
+        assert!(resp.contains("200"), "{profile} {resp}");
+        assert!(resp.contains("loom"), "{profile} {resp}");
+        assert!(!resp.contains("not available"), "{profile} {resp}");
+    }
+}
+
+#[tokio::test]
+async fn missing_speculation_draft_fails_closed() {
     let loom_addr = free_addr().await;
     let metrics_addr = free_addr().await;
     let cfg = format!(
@@ -1223,8 +1283,13 @@ async fn missing_speculation_profile_fails_closed() {
         [[worker]]
         id = "hybrid-spec"
         kind = "local_spec_ffi"
-        engine = "mock"
+        engine = "llama"
         speculation_profile = "mtp"
+        target_model = "/tmp/loom-missing-target.gguf"
+        draft_model = "/tmp/loom-missing-mtp-draft.gguf"
+        llama_lib_dir = "/tmp/loom-missing-llama"
+        target_device = "ROCm0"
+        draft_device = "ROCm0"
         models = ["mtp-spec"]
 
         [[route]]
@@ -1250,10 +1315,14 @@ async fn missing_speculation_profile_fails_closed() {
     )
     .await;
     assert!(
-        resp.contains("mtp") && resp.contains("not available"),
+        resp.contains("502")
+            || resp.contains("missing")
+            || resp.contains("failed")
+            || resp.contains("draft"),
         "{resp}"
     );
     assert!(!resp.contains("\"content\":\"loom"), "{resp}");
+    assert!(!resp.contains("xdna-suffix"), "{resp}");
 }
 
 async fn spawn_labeled_mock(label: &'static str) -> SocketAddr {

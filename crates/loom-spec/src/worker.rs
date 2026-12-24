@@ -427,9 +427,33 @@ mod tests {
     }
 
     #[test]
-    fn missing_speculation_backend_fails_closed() {
+    fn mock_mtp_eagle3_and_dflash2_generate() {
+        for profile in [
+            SpeculationProfile::Mtp,
+            SpeculationProfile::Eagle3,
+            SpeculationProfile::Dflash2,
+        ] {
+            let mut config = mock_config();
+            config.speculation_profile = Some(profile);
+            let worker = SpecWorker::new(config);
+            let json = worker
+                .complete_json(
+                    br#"{"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+                )
+                .unwrap();
+            let text = String::from_utf8(json).unwrap();
+            assert!(text.contains("loom"), "{profile:?} {text}");
+        }
+    }
+
+    #[test]
+    fn missing_llama_draft_fails_closed() {
         let mut config = mock_config();
+        config.engine = Some(SpecEngineKind::Llama);
         config.speculation_profile = Some(SpeculationProfile::Mtp);
+        config.target_model = Some("/tmp/loom-missing-target.gguf".into());
+        config.draft_model = Some("/tmp/loom-missing-mtp-draft.gguf".into());
+        config.llama_lib_dir = Some("/tmp/loom-missing-llama".into());
         let worker = SpecWorker::new(config);
         let err = worker
             .complete_json(
@@ -437,8 +461,14 @@ mod tests {
             )
             .unwrap_err();
         let message = err.to_string();
-        assert!(message.contains("mtp"), "{message}");
-        assert!(message.contains("not available"), "{message}");
+        assert!(
+            message.contains("missing")
+                || message.contains("failed")
+                || message.contains("draft")
+                || message.contains("llama"),
+            "{message}"
+        );
+        assert!(!message.contains("not available"), "{message}");
         assert!(!worker.loaded());
     }
 }
