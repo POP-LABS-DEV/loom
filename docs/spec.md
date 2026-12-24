@@ -387,7 +387,7 @@ enabled = false
 credit_budget = 0
 ```
 
-A speculative worker may set `speculation_profile = "xdna-suffix"`, `"mtp"`, `"eagle3"`, `"dflash2"`, or `"ngram-cache"`.
+A speculative worker may set `speculation_profile = "xdna-suffix"`, `"mtp"`, `"eagle3"`, `"dflash2"`, `"dspark"`, `"lilicorr"`, or `"ngram-cache"`.
 
 ---
 

@@ -33,7 +33,7 @@ On-demand model loading and unloading uses `llama-server`'s native `/models/load
 
 The example routes in [config.md](config.md) send `X-Loom-Lane: eco` requests with `max_tokens_lte = 256` to `npu-resident` on the ephemeral slot class, and send the default primary coding route to `gpu-primary` on the primary slot class.
 
-M5 adds per-worker `speculation_profile` values: `xdna-suffix`, `mtp`, `eagle3`, `dflash2`, and `ngram-cache`. The n-gram cache can run with a draft model or alone when Voxtype or `file-golem` holds the NPU. `mtp`, `eagle3`, and `dflash2` wrap llama.cpp `draft-mtp`, `draft-eagle3`, and `draft-dflash2` and run when the matching draft GGUF is configured. Those GPU drafts do not take an NPU lease unless `draft_device` or `target_device` is `XDNA0`. A missing, unloadable, or incompatible draft fails closed and does not fall back to `xdna-suffix`.
+M5 adds per-worker `speculation_profile` values: `xdna-suffix`, `mtp`, `eagle3`, `dflash2`, `dspark`, `lilicorr`, and `ngram-cache`. The n-gram cache can run with a draft model or alone when Voxtype or `file-golem` holds the NPU. `mtp`, `eagle3`, `dflash2`, `dspark`, and `lilicorr` wrap llama.cpp `draft-mtp`, `draft-eagle3`, `draft-dflash2`, `draft-dspark`, and `draft-lilicorr` and run when the matching draft GGUF is configured. Those GPU drafts do not take an NPU lease unless `draft_device` or `target_device` is `XDNA0`. A missing, unloadable, or incompatible draft fails closed and does not fall back to `xdna-suffix`.
 
 ## Coupling to `ggml-xdna`
 
