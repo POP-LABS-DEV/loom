@@ -118,6 +118,106 @@ pub fn scan_request(body: &[u8]) -> Result<Scan, ScanError> {
     Ok(scan)
 }
 
+/// System prompt bytes used for repo-prewarm restore matching.
+///
+/// Prefers a top-level `system` string, then the first `system` or `developer`
+/// message content. Returned slices exclude surrounding quotes.
+pub fn system_prompt_bytes<'a>(body: &'a [u8], scan: &Scan) -> Option<&'a [u8]> {
+    if let Some(span) = scan.system {
+        return Some(unquote(span.slice(body)));
+    }
+    scan.messages
+        .and_then(|span| first_system_content(span.slice(body)))
+}
+
+fn unquote(raw: &[u8]) -> &[u8] {
+    if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+fn first_system_content(messages: &[u8]) -> Option<&[u8]> {
+    let mut cur = Cursor {
+        body: messages,
+        pos: 0,
+    };
+    cur.skip_ws();
+    if cur.next() != Some(b'[') {
+        return None;
+    }
+    loop {
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b']') => return None,
+            Some(b'{') => {}
+            Some(b',') => {
+                cur.pos += 1;
+                continue;
+            }
+            _ => return None,
+        }
+        let start = cur.pos;
+        cur.skip_value().ok()?;
+        let object = &messages[start..cur.pos];
+        if let Some(content) = system_content_in_object(object) {
+            return Some(content);
+        }
+        cur.skip_ws();
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        }
+    }
+}
+
+fn system_content_in_object(object: &[u8]) -> Option<&[u8]> {
+    let mut cur = Cursor {
+        body: object,
+        pos: 0,
+    };
+    cur.skip_ws();
+    if cur.next() != Some(b'{') {
+        return None;
+    }
+    let mut role = None;
+    let mut content = None;
+    loop {
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b'}') => break,
+            Some(b'"') => {}
+            Some(b',') => {
+                cur.pos += 1;
+                continue;
+            }
+            _ => return None,
+        }
+        let key = cur.parse_string().ok()?;
+        cur.skip_ws();
+        if cur.next() != Some(b':') {
+            return None;
+        }
+        cur.skip_ws();
+        let value_start = cur.pos;
+        cur.skip_value().ok()?;
+        let value = &object[value_start..cur.pos];
+        match key {
+            b"role" => role = Some(unquote(value)),
+            b"content" => content = Some(unquote(value)),
+            _ => {}
+        }
+        cur.skip_ws();
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        }
+    }
+    match role {
+        Some(b"system" | b"developer") => content,
+        _ => None,
+    }
+}
+
 fn string_inner(body: &[u8], value: Span) -> Option<Span> {
     let bytes = value.slice(body);
     if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
@@ -332,5 +432,19 @@ mod tests {
     #[test]
     fn rejects_non_object() {
         assert_eq!(scan_request(br#"[]"#), Err(ScanError::NotObject));
+    }
+
+    #[test]
+    fn reads_system_from_top_level_or_messages() {
+        let top = br#"{"system":"repo-prefix","messages":[]}"#;
+        let scan = scan_request(top).unwrap();
+        assert_eq!(system_prompt_bytes(top, &scan), Some(&b"repo-prefix"[..]));
+        let nested =
+            br#"{"messages":[{"role":"system","content":"repo-prefix"},{"role":"user","content":"hi"}]}"#;
+        let scan = scan_request(nested).unwrap();
+        assert_eq!(
+            system_prompt_bytes(nested, &scan),
+            Some(&b"repo-prefix"[..])
+        );
     }
 }

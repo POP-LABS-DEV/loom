@@ -2,6 +2,7 @@
 
 mod anthropic;
 mod memguard;
+mod prewarm;
 mod proxy;
 mod server;
 mod supervisor;

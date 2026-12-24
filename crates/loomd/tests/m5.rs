@@ -99,6 +99,222 @@ async fn unified_kv_reports_one_shared_pool_and_restore_pins_slot() {
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
 
+#[tokio::test]
+async fn prewarm_writes_repo_snapshot_and_cold_session_restores() {
+    let spill_dir = std::env::temp_dir().join(format!("loom-m5-prewarm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let slots = spawn_slot_mock(spill_dir.clone()).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let repo = write_fixture_repo("ok");
+    let ac = spill_dir.join("ac-online");
+    std::fs::write(&ac, "1\n").unwrap();
+    let cfg = prewarm_config(loom_addr, metrics_addr, slots, &spill_dir, &ac, true);
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let warmed = http_post(
+        loom_addr,
+        "/v1/admin/prewarm",
+        &format!(r#"{{"repo":"{}"}}"#, repo.display()),
+    )
+    .await;
+    assert!(warmed.contains("200"), "{warmed}");
+    assert!(warmed.contains("repo-"), "{warmed}");
+    let filename = warmed
+        .split("\"filename\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        spill_dir.join(&filename).exists(),
+        "missing {filename} in {}",
+        spill_dir.display()
+    );
+    let prompt = fixture_prompt(&repo);
+    let restore = http_post_headers(
+        loom_addr,
+        "/v1/chat/completions",
+        &chat_body(&prompt),
+        "X-Loom-Session: cold-repo\r\n",
+    )
+    .await;
+    assert!(restore.contains("200"), "{restore}");
+    let metrics = http_get(metrics_addr, "/metrics").await;
+    assert!(
+        metrics.contains("prewarm_restore_ms"),
+        "restore should record prewarm_restore_ms: {metrics}"
+    );
+    let listed = http_get(loom_addr, "/v1/admin/slots").await;
+    assert!(
+        !listed.contains(&format!("spilled {filename}")),
+        "cold restore should consume the snapshot: {listed}"
+    );
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
+async fn prewarm_refuses_battery_and_memguard_stage2() {
+    let spill_dir =
+        std::env::temp_dir().join(format!("loom-m5-prewarm-deny-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let slots = spawn_slot_mock(spill_dir.clone()).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let repo = write_fixture_repo("deny");
+    let ac = spill_dir.join("ac-online");
+    std::fs::write(&ac, "0\n").unwrap();
+    let cfg = prewarm_config(loom_addr, metrics_addr, slots, &spill_dir, &ac, true);
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+    let battery = http_post(
+        loom_addr,
+        "/v1/admin/prewarm",
+        &format!(r#"{{"repo":"{}"}}"#, repo.display()),
+    )
+    .await;
+    assert!(battery.contains("503"), "{battery}");
+    assert!(battery.contains("AC-only"), "{battery}");
+
+    std::fs::write(&ac, "1\n").unwrap();
+    let stage2 = http_post(
+        loom_addr,
+        "/v1/admin/memory-budget",
+        r#"{"available_gib":12}"#,
+    )
+    .await;
+    assert!(stage2.contains("stage=2"), "{stage2}");
+    let refused = http_post(
+        loom_addr,
+        "/v1/admin/prewarm",
+        &format!(r#"{{"repo":"{}"}}"#, repo.display()),
+    )
+    .await;
+    assert!(refused.contains("503"), "{refused}");
+    assert!(refused.contains("stage 2"), "{refused}");
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+fn prewarm_config(
+    loom_addr: SocketAddr,
+    metrics_addr: SocketAddr,
+    slots: SocketAddr,
+    spill_dir: &std::path::Path,
+    ac: &std::path::Path,
+    memory_guard: bool,
+) -> String {
+    let guard = if memory_guard {
+        r#"
+        [memory_guard]
+        enabled = true
+        sys_mem_soft_gib = 20
+        sys_mem_idle_shed_gib = 14
+        sys_mem_emergency_gib = 10
+        nvme_spill_enabled = false
+        "#
+    } else {
+        ""
+    };
+    format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [spill]
+        dir = "{spill}"
+        max_bytes = "1 MiB"
+        min_tokens_to_spill = 8192
+
+        [npu_arbiter]
+        enabled = false
+        power_supply_glob = "{ac}"
+
+        [prewarm]
+        enabled = true
+        ac_only = true
+        idle_only = true
+        checkpoint_prefix = "repo-"
+
+        {guard}
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{slots}"
+        slots_total = 2
+        primary_slots = [0, 1]
+        ephemeral_slots = []
+        slot_save_path = "{spill}"
+        models = ["gemma"]
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        slot_class = "primary"
+        "#,
+        spill = spill_dir.display(),
+        ac = ac.display()
+    )
+}
+
+fn write_fixture_repo(tag: &str) -> std::path::PathBuf {
+    let repo = std::env::temp_dir().join(format!("loom-m5-repo-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "Keep edits small – fixture.\n").unwrap();
+    std::fs::write(repo.join("README.md"), "fixture repo\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    repo
+}
+
+fn chat_body(prompt: &str) -> String {
+    let system = prompt
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!(
+        r#"{{"model":"gemma","max_tokens":8,"system":"{system}","messages":[{{"role":"system","content":"{system}"}},{{"role":"user","content":"cold start"}}]}}"#
+    )
+}
+
+fn fixture_prompt(repo: &std::path::Path) -> String {
+    let mut out = String::new();
+    out.push_str("AGENTS.md\nKeep edits small – fixture.\n\n");
+    out.push_str("DIR\nAGENTS.md\nREADME.md\nsrc\n");
+    out.push_str("HEADERS\n");
+    out.push_str(&repo.join("README.md").display().to_string());
+    out.push('\n');
+    out.push_str("fixture repo\n\n");
+    out.push_str(&repo.join("src/lib.rs").display().to_string());
+    out.push('\n');
+    out.push_str("pub fn fixture() {}\n\n");
+    out
+}
+
 async fn spawn_slot_mock(spill_dir: std::path::PathBuf) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -164,6 +380,10 @@ async fn http_get(addr: SocketAddr, path: &str) -> String {
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn http_post(addr: SocketAddr, path: &str, body: &str) -> String {
+    http_post_headers(addr, path, body, "").await
 }
 
 async fn http_post_headers(addr: SocketAddr, path: &str, body: &str, extra: &str) -> String {

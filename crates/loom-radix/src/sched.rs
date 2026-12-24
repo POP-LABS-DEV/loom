@@ -1,4 +1,4 @@
-use crate::fingerprint::{estimate_tokens, fingerprint_with_tools};
+use crate::fingerprint::{estimate_tokens, fingerprint, fingerprint_with_tools};
 use crate::tree::{RadixTree, SlotState};
 use blake3::Hasher;
 use loom_core::{ClassifyPolicy, PrefixKey, SlotClass, SlotId, WorkerId};
@@ -18,6 +18,7 @@ pub struct AssignRequest<'a> {
     pub route_class: Option<SlotClass>,
     pub policy: ClassifyPolicy,
     pub checkpoint_name: Option<&'a str>,
+    pub prewarm_system: Option<&'a [u8]>,
     pub now_ns: u64,
 }
 
@@ -200,7 +201,10 @@ impl SlotScheduler {
             };
         }
 
-        if let Some(spilled) = self.find_spilled(req.session, &key) {
+        if let Some(spilled) = self
+            .find_spilled(req.session, &key)
+            .or_else(|| self.find_prewarm(req.prewarm_system))
+        {
             let restore_name = spilled.filename.clone();
             if let Some(free) = self.free_slot(class) {
                 return SlotPlan::Restore {
@@ -294,6 +298,52 @@ impl SlotScheduler {
                 slot.checkpoint_path = None;
             }
         }
+    }
+
+    pub fn mark_free(&mut self, slot: SlotId) {
+        self.tree.remove_slot(slot);
+        if let Some(session) = self.slot(slot).and_then(|state| state.session.clone()) {
+            self.sessions.remove(&session);
+        }
+        if let Some(state) = self.slot_mut(slot) {
+            state.occupied = false;
+            state.checkpoint_path = None;
+            state.session = None;
+            state.key = PrefixKey::default();
+            state.est_tokens = 0;
+        }
+    }
+
+    pub fn idle_slot(&self, class: SlotClass) -> SlotId {
+        self.free_slot(class).unwrap_or(SlotId(0))
+    }
+
+    pub fn register_prewarm(
+        &mut self,
+        key: PrefixKey,
+        filename: String,
+        est_tokens: u32,
+        now_ns: u64,
+    ) {
+        self.spilled.retain(|item| item.filename != filename);
+        self.spilled.push(SpilledSession {
+            key,
+            session: None,
+            filename,
+            est_tokens,
+            last_used_ns: now_ns,
+        });
+    }
+
+    fn find_prewarm(&self, system: Option<&[u8]>) -> Option<&SpilledSession> {
+        let system = system?;
+        if system.is_empty() {
+            return None;
+        }
+        let key = fingerprint(Some(system), None);
+        self.spilled
+            .iter()
+            .find(|item| item.session.is_none() && item.key == key)
     }
 
     pub fn primary_occupied(&self) -> Vec<SlotId> {
@@ -529,6 +579,7 @@ mod tests {
             route_class: None,
             policy: ClassifyPolicy::default(),
             checkpoint_name: None,
+            prewarm_system: None,
             now_ns: now,
         }
     }
@@ -834,6 +885,32 @@ mod tests {
         assert!(
             !matches!(restore, SlotPlan::Restore { .. }),
             "evicted checkpoint must not restore, got {restore:?}"
+        );
+    }
+
+    #[test]
+    fn prewarm_snapshot_restores_a_matching_cold_session() {
+        let mut sched = sched();
+        let prompt = b"AGENTS.md\nrepo rules";
+        sched.register_prewarm(
+            fingerprint(Some(prompt), None),
+            "repo-abcd.bin".to_string(),
+            32,
+            1,
+        );
+        let mut request = req(
+            b"\"other\"",
+            br#"[{"role":"system","content":"AGENTS.md\nrepo rules"},{"role":"user","content":"hi"}]"#,
+            Some(16),
+            Some("cold"),
+            None,
+            2,
+        );
+        request.prewarm_system = Some(prompt);
+        let plan = sched.plan(request, None);
+        assert!(
+            matches!(plan, SlotPlan::Restore { ref filename, .. } if filename == "repo-abcd.bin"),
+            "matching cold session should restore prewarm, got {plan:?}"
         );
     }
 }

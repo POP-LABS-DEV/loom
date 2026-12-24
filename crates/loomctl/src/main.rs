@@ -38,6 +38,12 @@ enum Command {
     Npu,
     /// List held NPU leases.
     Leases,
+    /// Compile a repo prefix snapshot for cold session restore.
+    Prewarm {
+        /// Repository root. `$HOME` is expanded by loomd.
+        #[arg(long)]
+        repo: PathBuf,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +69,10 @@ async fn main() -> anyhow::Result<()> {
         Command::Evict => post_text(&args.addr, "/v1/admin/spill/evict", "").await,
         Command::Npu => get_text(&args.addr, "/v1/npu").await,
         Command::Leases => get_text(&args.addr, "/v1/npu/leases").await,
+        Command::Prewarm { repo } => {
+            let body = serde_json::json!({ "repo": repo }).to_string();
+            post_json(&args.addr, "/v1/admin/prewarm", &body).await
+        }
     }
 }
 
@@ -81,6 +91,20 @@ async fn post_text(addr: &str, path: &str, body: &str) -> anyhow::Result<()> {
     let text = http_exchange(addr, req.as_bytes()).await?;
     print!("{text}");
     Ok(())
+}
+
+async fn post_json(addr: &str, path: &str, body: &str) -> anyhow::Result<()> {
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let text = http_exchange(addr, req.as_bytes()).await?;
+    print!("{text}");
+    if text.contains("200") {
+        Ok(())
+    } else {
+        bail!("prewarm failed");
+    }
 }
 
 async fn status(addr: &str) -> anyhow::Result<()> {

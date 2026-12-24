@@ -365,6 +365,9 @@ impl Daemon {
         if path == "/v1/admin/spill/evict" {
             return self.admin_evict();
         }
+        if path == "/v1/admin/prewarm" {
+            return self.admin_prewarm(req).await;
+        }
         if path == "/v1/npu" || path == "/v1/npu/leases" {
             return self.admin_npu().await;
         }
@@ -529,6 +532,51 @@ impl Daemon {
         let removed = evict_lru(Path::new(&spill.dir), 0);
         forget_spilled_files(&self.proxy.schedulers, &removed);
         text_response(StatusCode::OK, "evicted")
+    }
+
+    async fn admin_prewarm(&self, req: Request<Incoming>) -> Response<ResponseBody> {
+        let body = match req.into_body().collect().await {
+            Ok(buf) => buf.to_bytes(),
+            Err(err) => return text_response(StatusCode::BAD_REQUEST, err.to_string()),
+        };
+        let repo = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("repo")
+                    .and_then(|repo| repo.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|repo| !repo.is_empty());
+        let Some(repo) = repo else {
+            return text_response(StatusCode::BAD_REQUEST, "prewarm needs {\"repo\":\"...\"}");
+        };
+        match crate::prewarm::run_prewarm(&self.proxy, Path::new(&repo)).await {
+            Ok(result) => {
+                let payload = serde_json::json!({
+                    "filename": result.filename,
+                    "repo": result.repo,
+                    "system": result.system,
+                });
+                bytes_response(
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from(payload.to_string()),
+                )
+            }
+            Err(err) => {
+                let status = if err.contains("AC-only")
+                    || err.contains("stage 2")
+                    || err.contains("interactive")
+                    || err.contains("disabled")
+                {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                text_response(status, err)
+            }
+        }
     }
 
     async fn admin_npu(&self) -> Response<ResponseBody> {

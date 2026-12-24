@@ -516,6 +516,14 @@ impl Supervisor {
         }
     }
 
+    pub fn inflight(&self, worker_id: &str) -> u32 {
+        self.lock()
+            .slots
+            .get(worker_id)
+            .map(|slot| slot.inflight)
+            .unwrap_or(0)
+    }
+
     fn mark_used(&self, worker_id: &str, inflight: bool) {
         let mut inner = self.lock();
         if let Some(slot) = inner.slots.get_mut(worker_id) {

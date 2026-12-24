@@ -31,6 +31,12 @@ sort_tool_keys = true
 unified = true
 cache_idle_slots = true
 
+[prewarm]
+enabled = true
+ac_only = true
+idle_only = true
+checkpoint_prefix = "repo-"
+
 [radix]
 primary_token_threshold = 8192
 ephemeral_max_tokens = 256

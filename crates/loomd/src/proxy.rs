@@ -17,7 +17,10 @@ use loom_core::{
 use loom_metrics::Metrics;
 use loom_radix::{AssignRequest, SlotPlan, SlotScheduler, SpillSettings, estimate_tokens};
 use loom_spec::SpecWorker;
-use loom_wire::{CanonicalizeOpts, SlabPool, SseScanner, canonicalize, plan_splice, scan_request};
+use loom_wire::{
+    CanonicalizeOpts, SlabPool, SseScanner, canonicalize, plan_splice, scan_request,
+    system_prompt_bytes,
+};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -423,6 +426,7 @@ impl Proxy {
         if let Some(dir) = worker.save_path(config.spill.as_ref()) {
             let _ = std::fs::create_dir_all(dir);
         }
+        let prewarm_system = system_prompt_bytes(body, scan).map(|bytes| bytes.to_vec());
         for _ in 0..6 {
             let plan = {
                 let mut map = self.schedulers.lock().expect("schedulers");
@@ -442,6 +446,7 @@ impl Proxy {
                         route_class: decision.slot_class,
                         policy: self.policy.clone(),
                         checkpoint_name: None,
+                        prewarm_system: prewarm_system.as_deref(),
                         now_ns: now_ns(),
                     },
                     spill.as_ref(),
@@ -474,7 +479,11 @@ impl Proxy {
                     let started = self.metrics.now();
                     match restore_slot(&self.client, worker, slot.0, &filename).await {
                         Ok(_) => {
-                            self.metrics.record_spill_restore_ms(started);
+                            if filename.starts_with(&config.prewarm.checkpoint_prefix) {
+                                self.metrics.record_prewarm_restore_ms(started);
+                            } else {
+                                self.metrics.record_spill_restore_ms(started);
+                            }
                             let mut map = self.schedulers.lock().expect("schedulers");
                             if let Some(sched) = map.get_mut(&worker.id) {
                                 sched.mark_restored(

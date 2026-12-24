@@ -53,6 +53,35 @@ pub struct Config {
     pub canonicalize: CanonicalizeConfig,
     #[serde(default)]
     pub kv: KvConfig,
+    #[serde(default)]
+    pub prewarm: PrewarmConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PrewarmConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub ac_only: bool,
+    #[serde(default = "default_true")]
+    pub idle_only: bool,
+    #[serde(default = "default_prewarm_prefix")]
+    pub checkpoint_prefix: String,
+}
+
+impl Default for PrewarmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ac_only: true,
+            idle_only: true,
+            checkpoint_prefix: default_prewarm_prefix(),
+        }
+    }
+}
+
+fn default_prewarm_prefix() -> String {
+    "repo-".to_string()
 }
 
 #[derive(Clone, Debug, Deserialize)]
