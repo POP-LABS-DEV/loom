@@ -427,11 +427,13 @@ mod tests {
     }
 
     #[test]
-    fn mock_mtp_eagle3_and_dflash2_generate() {
+    fn mock_mtp_eagle3_dflash2_dspark_and_lilicorr_generate() {
         for profile in [
             SpeculationProfile::Mtp,
             SpeculationProfile::Eagle3,
             SpeculationProfile::Dflash2,
+            SpeculationProfile::Dspark,
+            SpeculationProfile::Lilicorr,
         ] {
             let mut config = mock_config();
             config.speculation_profile = Some(profile);

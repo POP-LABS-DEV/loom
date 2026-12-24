@@ -1208,6 +1208,8 @@ async fn mock_speculation_profiles_generate() {
         ("mtp", "mtp-spec"),
         ("eagle3", "eagle-spec"),
         ("dflash2", "dflash-spec"),
+        ("dspark", "dspark-spec"),
+        ("lilicorr", "lilicorr-spec"),
     ] {
         let loom_addr = free_addr().await;
         let metrics_addr = free_addr().await;
