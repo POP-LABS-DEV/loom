@@ -44,6 +44,13 @@ trivial_worker = "gpu-primary"
 standard_worker = "gpu-primary"
 cloud_worker = ""
 
+[stuck_loop]
+enabled = true
+window = 6
+matches = 3
+policy = "hint"
+escalate_worker = ""
+
 [radix]
 primary_token_threshold = 8192
 ephemeral_max_tokens = 256

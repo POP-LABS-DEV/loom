@@ -15,7 +15,10 @@ use loom_core::{
     WorkerConfig, WorkerKind, match_route,
 };
 use loom_metrics::Metrics;
-use loom_radix::{AssignRequest, SlotPlan, SlotScheduler, SpillSettings, estimate_tokens};
+use loom_radix::{
+    AssignRequest, SlotPlan, SlotScheduler, SpillSettings, StuckLoopDetector, estimate_tokens,
+    hash_turn,
+};
 use loom_spec::SpecWorker;
 use loom_wire::{
     CanonicalizeOpts, SlabPool, SseScanner, canonicalize, plan_splice, scan_request,
@@ -53,6 +56,7 @@ pub struct Proxy {
     pub memguard: Option<Arc<MemGuard>>,
     pub spec_workers: Arc<HashMap<String, Arc<SpecWorker>>>,
     pub supervisor: Arc<Supervisor>,
+    pub stuck_loops: Arc<Mutex<StuckLoopDetector>>,
 }
 
 impl Proxy {
@@ -103,7 +107,8 @@ impl Proxy {
             Ok(body) => body,
             Err(err) => return text_response(StatusCode::BAD_REQUEST, err.to_string()),
         };
-        let body = self.maybe_canonicalize(body);
+        let session = header_str(&headers, &config.headers.session);
+        let mut body = self.maybe_canonicalize(body);
 
         if self
             .memguard
@@ -121,6 +126,31 @@ impl Proxy {
         }
 
         let start = self.metrics.now();
+        let mut stuck_event = None;
+        if config.stuck_loop.enabled
+            && let Some(session) = session
+            && matches!(
+                path.as_str(),
+                "/v1/chat/completions" | "/v1/messages" | "/v1/completions"
+            )
+        {
+            let turns = loop_turns(&body);
+            let fired = self.stuck_loops.lock().expect("stuck loops").observe(
+                session,
+                &turns,
+                config.stuck_loop.window,
+                config.stuck_loop.matches,
+            );
+            if fired {
+                self.metrics.record_stuck_loop();
+                stuck_event = Some(config.stuck_loop.policy.clone());
+                match config.stuck_loop.policy.as_str() {
+                    "hint" => body = inject_loop_hint(&body),
+                    "notify" => notify_stuck_loop(session),
+                    _ => {}
+                }
+            }
+        }
         let scan = if !body.is_empty() {
             scan_request(&body).ok()
         } else {
@@ -201,6 +231,12 @@ impl Proxy {
             && let Some(switched) = self.classify_with_systemone(&body).await
         {
             decision.target_worker = switched;
+        }
+
+        if stuck_event.as_deref() == Some("escalate")
+            && !config.stuck_loop.escalate_worker.is_empty()
+        {
+            decision.target_worker = config.stuck_loop.escalate_worker.clone();
         }
 
         let mut fallback_reason = "none";
@@ -377,7 +413,7 @@ impl Proxy {
         .await
         {
             Ok(upstream) => {
-                if decision.protocol == RouteProtocol::Anthropic {
+                let mut response = if decision.protocol == RouteProtocol::Anthropic {
                     self.wrap_anthropic(
                         upstream,
                         worker.device_header(),
@@ -400,7 +436,11 @@ impl Proxy {
                         lease,
                         inflight,
                     )
+                };
+                if let Some(policy) = stuck_event.as_deref() {
+                    stamp_stuck_loop(&mut response, policy);
                 }
+                response
             }
             Err(err) => backend_error(err),
         }
@@ -924,6 +964,73 @@ fn parse_autorouter_tier(response: &[u8]) -> AutorouterTier {
         AutorouterTier::High
     } else {
         AutorouterTier::Standard
+    }
+}
+
+fn loop_turns(body: &[u8]) -> Vec<[u8; 32]> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(messages) = value
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut turns = Vec::new();
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(|role| role.as_str())
+            .unwrap_or("");
+        let content = message
+            .get("content")
+            .and_then(|content| content.as_str())
+            .unwrap_or("");
+        let tool_error = role == "tool"
+            && (content.contains("error")
+                || content.contains("Error")
+                || message.get("is_error").and_then(|flag| flag.as_bool()) == Some(true));
+        if role == "assistant" || tool_error {
+            turns.push(hash_turn(role, content));
+        }
+    }
+    turns
+}
+
+fn inject_loop_hint(body: &Bytes) -> Bytes {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.clone();
+    };
+    let hint = serde_json::json!({
+        "role": "system",
+        "content": "loom stuck-loop: the last turns repeated. Change approach and do not retry the same tool call."
+    });
+    if let Some(messages) = value
+        .get_mut("messages")
+        .and_then(|messages| messages.as_array_mut())
+    {
+        messages.insert(0, hint);
+    }
+    serde_json::to_vec(&value)
+        .map(Bytes::from)
+        .unwrap_or_else(|_| body.clone())
+}
+
+fn notify_stuck_loop(session: &str) {
+    let text = format!("loom stuck loop on session {session}");
+    let _ = std::process::Command::new("hyprctl")
+        .args(["notify", "1", "3000", "0", &text])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn stamp_stuck_loop(response: &mut Response<ResponseBody>, policy: &str) {
+    if let Ok(value) = http::HeaderValue::from_str(policy) {
+        response
+            .headers_mut()
+            .insert(http::HeaderName::from_static("x-loom-stuck-loop"), value);
     }
 }
 

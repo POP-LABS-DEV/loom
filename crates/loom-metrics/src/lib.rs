@@ -10,6 +10,7 @@ pub struct Metrics {
     requests: AtomicU64,
     sse_chunks: AtomicU64,
     systemone: AtomicU64,
+    stuck_loop: AtomicU64,
     ingress_us: Mutex<Histogram<u64>>,
     sse_us: Mutex<Histogram<u64>>,
     systemone_us: Mutex<Histogram<u64>>,
@@ -30,6 +31,7 @@ impl Metrics {
             requests: AtomicU64::new(0),
             sse_chunks: AtomicU64::new(0),
             systemone: AtomicU64::new(0),
+            stuck_loop: AtomicU64::new(0),
             ingress_us: Mutex::new(Histogram::new(3).expect("ingress histogram")),
             sse_us: Mutex::new(Histogram::new(3).expect("sse histogram")),
             systemone_us: Mutex::new(Histogram::new(3).expect("systemone histogram")),
@@ -94,6 +96,10 @@ impl Metrics {
             .lock()
             .expect("prewarm histogram")
             .record(ms.max(1));
+    }
+
+    pub fn record_stuck_loop(&self) {
+        self.stuck_loop.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_autorouter_ms(&self, start_raw: u64) {
@@ -163,6 +169,8 @@ loom_requests_total {}
 loom_sse_chunks_total {}
 # TYPE loom_systemone_requests_total counter
 loom_systemone_requests_total {}
+# TYPE loom_stuck_loop_total counter
+loom_stuck_loop_total {}
 # TYPE router_ingress_us summary
 router_ingress_us{{quantile=\"0.99\"}} {}
 router_ingress_us_sum {}
@@ -195,6 +203,7 @@ loom_memory_pressure_stage {}
             self.requests.load(Ordering::Relaxed),
             self.sse_chunks.load(Ordering::Relaxed),
             self.systemone.load(Ordering::Relaxed),
+            self.stuck_loop.load(Ordering::Relaxed),
             ingress.value_at_quantile(0.99),
             ingress.mean() * ingress.len() as f64,
             ingress.len(),

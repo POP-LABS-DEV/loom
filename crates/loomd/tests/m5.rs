@@ -498,6 +498,93 @@ async fn auto_alias_classifies_and_keeps_local_workers() {
     assert!(metrics.contains("autorouter_ms"), "{metrics}");
 }
 
+#[tokio::test]
+async fn stuck_loop_hints_after_three_matching_turns() {
+    let chat_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let chat = spawn_recording_mock(Arc::clone(&chat_body)).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [stuck_loop]
+        enabled = true
+        window = 6
+        matches = 3
+        policy = "hint"
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        models = ["gemma"]
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let repeated = r#"{"model":"gemma","messages":[{"role":"user","content":"edit"},{"role":"assistant","content":"same patch"},{"role":"user","content":"again"},{"role":"assistant","content":"same patch"},{"role":"user","content":"again"},{"role":"assistant","content":"same patch"}]}"#;
+    let third = http_post_headers(
+        loom_addr,
+        "/v1/chat/completions",
+        repeated,
+        "X-Loom-Session: loop-1\r\n",
+    )
+    .await;
+    assert!(third.contains("200"), "{third}");
+    assert!(
+        third
+            .to_ascii_lowercase()
+            .contains("x-loom-stuck-loop: hint"),
+        "{third}"
+    );
+    let hinted = chat_body.lock().unwrap().clone();
+    assert!(hinted.contains("loom stuck-loop"), "{hinted}");
+
+    let again = http_post_headers(
+        loom_addr,
+        "/v1/chat/completions",
+        repeated,
+        "X-Loom-Session: loop-1\r\n",
+    )
+    .await;
+    assert!(
+        !again
+            .to_ascii_lowercase()
+            .contains("x-loom-stuck-loop: hint"),
+        "policy should fire once: {again}"
+    );
+
+    let reset = http_post_headers(
+        loom_addr,
+        "/v1/chat/completions",
+        r#"{"model":"gemma","messages":[{"role":"assistant","content":"same patch"},{"role":"assistant","content":"same patch"},{"role":"assistant","content":"different patch"}]}"#,
+        "X-Loom-Session: loop-1\r\n",
+    )
+    .await;
+    assert!(reset.contains("200"), "{reset}");
+    let metrics = http_get(metrics_addr, "/metrics").await;
+    assert!(metrics.contains("loom_stuck_loop_total 1"), "{metrics}");
+}
+
 async fn spawn_recording_mock(last: Arc<std::sync::Mutex<String>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

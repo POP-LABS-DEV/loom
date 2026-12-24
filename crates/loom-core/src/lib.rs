@@ -7,8 +7,8 @@ pub use config::{
     AutorouterConfig, CanonicalizeConfig, ClassifyPolicy, Config, ConfigError, DeviceClass,
     GroupConfig, HeaderConfig, KvAccounting, KvConfig, MemoryGuardConfig, NpuArbiterConfig,
     NpuPriority, PrewarmConfig, RadixConfig, RouteConfig, RouteProtocol, ServerConfig, SlotClass,
-    SpecEngineKind, SpillConfig, SupervisorConfig, WorkerConfig, WorkerKind, expand_home_str,
-    parse_byte_size,
+    SpecEngineKind, SpillConfig, StuckLoopConfig, SupervisorConfig, WorkerConfig, WorkerKind,
+    expand_home_str, parse_byte_size,
 };
 pub use route::{RouteDecision, RouteFacts, match_route};
 

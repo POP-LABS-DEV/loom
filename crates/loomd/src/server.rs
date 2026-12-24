@@ -160,6 +160,7 @@ impl Daemon {
                 memguard,
                 spec_workers,
                 supervisor,
+                stuck_loops: Arc::new(Mutex::new(loom_radix::StuckLoopDetector::new())),
                 config: Arc::clone(&config),
             },
             config,

@@ -57,6 +57,46 @@ pub struct Config {
     pub prewarm: PrewarmConfig,
     #[serde(default)]
     pub autorouter: AutorouterConfig,
+    #[serde(default)]
+    pub stuck_loop: StuckLoopConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct StuckLoopConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_stuck_window")]
+    pub window: usize,
+    #[serde(default = "default_stuck_matches")]
+    pub matches: usize,
+    #[serde(default = "default_stuck_policy")]
+    pub policy: String,
+    #[serde(default)]
+    pub escalate_worker: String,
+}
+
+impl Default for StuckLoopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window: default_stuck_window(),
+            matches: default_stuck_matches(),
+            policy: default_stuck_policy(),
+            escalate_worker: String::new(),
+        }
+    }
+}
+
+fn default_stuck_window() -> usize {
+    6
+}
+
+fn default_stuck_matches() -> usize {
+    3
+}
+
+fn default_stuck_policy() -> String {
+    "hint".to_string()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -655,6 +695,20 @@ impl Config {
             if !self.autorouter.cloud_worker.is_empty() {
                 self.worker(&self.autorouter.cloud_worker)?;
             }
+        }
+        if self.stuck_loop.enabled && !self.stuck_loop.escalate_worker.is_empty() {
+            self.worker(&self.stuck_loop.escalate_worker)?;
+        }
+        if self.stuck_loop.enabled
+            && !matches!(
+                self.stuck_loop.policy.as_str(),
+                "hint" | "escalate" | "notify"
+            )
+        {
+            return Err(ConfigError::Invalid(format!(
+                "stuck_loop.policy must be hint, escalate, or notify, got {}",
+                self.stuck_loop.policy
+            )));
         }
         if let Some(spill) = &self.spill {
             if spill.dir.is_empty() {
