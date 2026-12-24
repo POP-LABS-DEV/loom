@@ -288,6 +288,11 @@ impl SlotScheduler {
 
     pub fn drop_spilled_file(&mut self, filename: &str) {
         self.spilled.retain(|item| item.filename != filename);
+        for slot in &mut self.slots {
+            if slot.checkpoint_path.as_deref() == Some(filename) {
+                slot.checkpoint_path = None;
+            }
+        }
     }
 
     pub fn primary_occupied(&self) -> Vec<SlotId> {
@@ -770,6 +775,63 @@ mod tests {
         assert!(
             matches!(restore, SlotPlan::Spill { .. }),
             "full pool should spill before restoring {spilled_session}, got {restore:?}"
+        );
+    }
+
+    #[test]
+    fn dropped_spill_file_is_not_restored() {
+        let mut sched = sched();
+        let spill = SpillSettings {
+            min_tokens_to_spill: 1,
+        };
+        let long = "x".repeat(64);
+        for (i, session) in ["a", "b"].iter().enumerate() {
+            let messages = format!("[{{\"role\":\"user\",\"content\":\"{long}-{session}\"}}]");
+            let plan = sched.plan(
+                req(
+                    b"\"sys\"",
+                    messages.as_bytes(),
+                    Some(512),
+                    Some(session),
+                    None,
+                    i as u64 + 1,
+                ),
+                Some(&spill),
+            );
+            assert!(matches!(plan, SlotPlan::Assigned { .. }));
+        }
+        let messages = format!("[{{\"role\":\"user\",\"content\":\"{long}-c\"}}]");
+        let plan = sched.plan(
+            req(
+                b"\"sys\"",
+                messages.as_bytes(),
+                Some(512),
+                Some("c"),
+                None,
+                3,
+            ),
+            Some(&spill),
+        );
+        let SlotPlan::Spill { victim, filename } = plan else {
+            panic!("expected spill, got {plan:?}");
+        };
+        sched.mark_spilled(victim, filename.clone(), 4);
+        sched.drop_spilled_file(&filename);
+        assert!(sched.spilled().is_empty());
+        let restore = sched.plan(
+            req(
+                b"\"sys\"",
+                format!("[{{\"role\":\"user\",\"content\":\"{long}-a\"}}]").as_bytes(),
+                Some(512),
+                Some("a"),
+                None,
+                5,
+            ),
+            Some(&spill),
+        );
+        assert!(
+            !matches!(restore, SlotPlan::Restore { .. }),
+            "evicted checkpoint must not restore, got {restore:?}"
         );
     }
 }

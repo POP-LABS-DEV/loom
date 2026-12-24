@@ -1,4 +1,4 @@
-use crate::anthropic::{openai_sse_to_anthropic, request_to_openai, response_to_anthropic};
+use crate::anthropic::{AnthropicSseTranslator, request_to_openai, response_to_anthropic};
 use crate::memguard::MemGuard;
 use crate::supervisor::{InflightGuard, Supervisor, SupervisorError};
 use bytes::Bytes;
@@ -321,10 +321,14 @@ impl Proxy {
                     self.wrap_anthropic(
                         upstream,
                         worker.device_header(),
-                        fallback_reason,
-                        anthropic_stream,
-                        &model_name,
-                        lease,
+                        SpecReply {
+                            protocol: decision.protocol,
+                            anthropic_stream,
+                            model: &model_name,
+                            fallback: fallback_reason,
+                            lease,
+                            inflight,
+                        },
                     )
                     .await
                 } else {
@@ -425,19 +429,38 @@ impl Proxy {
                     }
                 }
                 SlotPlan::Restore { slot, filename } => {
+                    let missing = worker
+                        .save_path(config.spill.as_ref())
+                        .map(|dir| !std::path::Path::new(dir).join(&filename).exists())
+                        .unwrap_or(false);
+                    if missing {
+                        let mut map = self.schedulers.lock().expect("schedulers");
+                        if let Some(sched) = map.get_mut(&worker.id) {
+                            sched.drop_spilled_file(&filename);
+                        }
+                        continue;
+                    }
                     let started = self.metrics.now();
-                    restore_slot(&self.client, worker, slot.0, &filename)
-                        .await
-                        .map_err(|err| err.to_string())?;
-                    self.metrics.record_spill_restore_ms(started);
-                    let mut map = self.schedulers.lock().expect("schedulers");
-                    if let Some(sched) = map.get_mut(&worker.id) {
-                        sched.mark_restored(
-                            slot,
-                            &filename,
-                            decision.slot_class.unwrap_or(SlotClass::Primary),
-                            now_ns(),
-                        );
+                    match restore_slot(&self.client, worker, slot.0, &filename).await {
+                        Ok(_) => {
+                            self.metrics.record_spill_restore_ms(started);
+                            let mut map = self.schedulers.lock().expect("schedulers");
+                            if let Some(sched) = map.get_mut(&worker.id) {
+                                sched.mark_restored(
+                                    slot,
+                                    &filename,
+                                    decision.slot_class.unwrap_or(SlotClass::Primary),
+                                    now_ns(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(%err, filename, "spill restore failed; dropping checkpoint");
+                            let mut map = self.schedulers.lock().expect("schedulers");
+                            if let Some(sched) = map.get_mut(&worker.id) {
+                                sched.drop_spilled_file(&filename);
+                            }
+                        }
                     }
                 }
             }
@@ -487,26 +510,29 @@ impl Proxy {
                     )));
                 }
             });
+            let spec_body = SpecStreamBody {
+                rx,
+                _lease: lease,
+                _inflight: inflight,
+            }
+            .boxed();
+            let body = if protocol == RouteProtocol::Anthropic {
+                AnthropicTranslateBody {
+                    inner: spec_body,
+                    translator: AnthropicSseTranslator::new(model),
+                    pending: std::collections::VecDeque::new(),
+                    inner_done: false,
+                }
+                .boxed()
+            } else {
+                spec_body
+            };
             let mut response = Response::builder()
                 .status(StatusCode::OK)
                 .header(http::header::CONTENT_TYPE, "text/event-stream")
-                .body(
-                    SpecStreamBody {
-                        rx,
-                        _lease: lease,
-                        _inflight: inflight,
-                    }
-                    .boxed(),
-                )
+                .body(body)
                 .expect("spec stream");
             stamp_loom_headers(response.headers_mut(), worker.device_header(), fallback);
-            if protocol == RouteProtocol::Anthropic {
-                let collected = collect_spec_stream(response.into_body()).await;
-                let translated = crate::anthropic::openai_sse_to_anthropic(&collected, model);
-                let mut rebuilt = bytes_response(StatusCode::OK, "text/event-stream", translated);
-                stamp_loom_headers(rebuilt.headers_mut(), worker.device_header(), fallback);
-                return rebuilt;
-            }
             response
         } else {
             let _lease = lease;
@@ -556,34 +582,128 @@ impl Proxy {
         &self,
         upstream: Response<Incoming>,
         device: &str,
-        fallback: &str,
-        stream: bool,
-        model: &str,
-        _lease: Option<OwnedLease>,
+        reply: SpecReply<'_>,
     ) -> Response<ResponseBody> {
+        let SpecReply {
+            anthropic_stream: stream,
+            model,
+            fallback,
+            lease,
+            inflight,
+            ..
+        } = reply;
         let (mut parts, body) = upstream.into_parts();
         stamp_loom_headers(&mut parts.headers, device, fallback);
         parts.headers.remove(http::header::CONTENT_LENGTH);
         parts.headers.remove(http::header::TRANSFER_ENCODING);
-        let collected = match body.collect().await {
-            Ok(buf) => buf.to_bytes(),
-            Err(err) => return backend_error(BackendError::Request(err.to_string())),
-        };
         if stream {
-            let translated = openai_sse_to_anthropic(&collected, model);
             parts.headers.insert(
                 http::header::CONTENT_TYPE,
                 http::HeaderValue::from_static("text/event-stream"),
             );
-            bytes_response_from(parts, translated)
-        } else {
-            let translated = response_to_anthropic(&collected, model);
-            parts.headers.insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json"),
-            );
-            bytes_response_from(parts, translated)
+            let translated = AnthropicTranslateBody {
+                inner: body,
+                translator: AnthropicSseTranslator::new(model),
+                pending: std::collections::VecDeque::new(),
+                inner_done: false,
+            };
+            let held = HoldGuardsBody {
+                inner: translated,
+                _lease: lease,
+                _inflight: inflight,
+            };
+            return Response::from_parts(parts, held.boxed());
         }
+        let _lease = lease;
+        let _inflight = inflight;
+        let collected = match body.collect().await {
+            Ok(buf) => buf.to_bytes(),
+            Err(err) => return backend_error(BackendError::Request(err.to_string())),
+        };
+        let translated = response_to_anthropic(&collected, model);
+        parts.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        bytes_response_from(parts, translated)
+    }
+}
+
+struct AnthropicTranslateBody<B> {
+    inner: B,
+    translator: AnthropicSseTranslator,
+    pending: std::collections::VecDeque<Bytes>,
+    inner_done: bool,
+}
+
+impl<B> hyper::body::Body for AnthropicTranslateBody<B>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        loop {
+            if let Some(chunk) = self.pending.pop_front() {
+                return Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))));
+            }
+            if self.inner_done {
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        let translated = self.translator.push(data);
+                        if !translated.is_empty() {
+                            self.pending.push_back(Bytes::from(translated));
+                        }
+                    }
+                }
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
+                Poll::Ready(None) => {
+                    let translated = self.translator.finish();
+                    self.inner_done = true;
+                    if !translated.is_empty() {
+                        self.pending.push_back(Bytes::from(translated));
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+struct HoldGuardsBody<B> {
+    inner: B,
+    _lease: Option<OwnedLease>,
+    _inflight: InflightGuard,
+}
+
+impl<B> hyper::body::Body for HoldGuardsBody<B>
+where
+    B: hyper::body::Body<Data = Bytes, Error = BoxError> + Unpin,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -743,11 +863,4 @@ impl hyper::body::Body for SpecStreamBody {
             Poll::Pending => Poll::Pending,
         }
     }
-}
-
-async fn collect_spec_stream(body: ResponseBody) -> Bytes {
-    body.collect()
-        .await
-        .map(|buf| buf.to_bytes())
-        .unwrap_or_default()
 }

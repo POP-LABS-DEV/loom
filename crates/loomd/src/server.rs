@@ -1,4 +1,4 @@
-use crate::memguard::{MemGuard, evict_lru, spill_listing};
+use crate::memguard::{MemGuard, evict_lru, forget_spilled_files, spill_listing};
 use crate::proxy::{Proxy, ResponseBody, bytes_response, text_response};
 use crate::supervisor::Supervisor;
 use anyhow::Context;
@@ -130,7 +130,11 @@ impl Daemon {
         }
         if let Some(spill) = config.spill.as_ref() {
             let _ = std::fs::create_dir_all(&spill.dir);
-            spawn_spill_janitor(spill.dir.clone(), spill.max_bytes().unwrap_or(u64::MAX));
+            spawn_spill_janitor(
+                spill.dir.clone(),
+                spill.max_bytes().unwrap_or(u64::MAX),
+                Arc::clone(&schedulers),
+            );
         }
         let policy = config.classify_policy();
         let config = Arc::new(RwLock::new(config));
@@ -499,7 +503,8 @@ impl Daemon {
         let Some(spill) = config.spill.as_ref() else {
             return text_response(StatusCode::OK, "spill disabled");
         };
-        evict_lru(Path::new(&spill.dir), 0);
+        let removed = evict_lru(Path::new(&spill.dir), 0);
+        forget_spilled_files(&self.proxy.schedulers, &removed);
         text_response(StatusCode::OK, "evicted")
     }
 
@@ -569,10 +574,15 @@ impl Daemon {
     }
 }
 
-fn spawn_spill_janitor(dir: String, max_bytes: u64) {
+fn spawn_spill_janitor(
+    dir: String,
+    max_bytes: u64,
+    schedulers: Arc<Mutex<HashMap<String, SlotScheduler>>>,
+) {
     tokio::spawn(async move {
         loop {
-            evict_lru(Path::new(&dir), max_bytes);
+            let removed = evict_lru(Path::new(&dir), max_bytes);
+            forget_spilled_files(&schedulers, &removed);
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });

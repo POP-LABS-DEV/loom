@@ -95,6 +95,148 @@ async fn routes_by_header_and_anthropic_protocol() {
 }
 
 #[tokio::test]
+async fn anthropic_tools_survive_translation() {
+    let chat_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let chat = spawn_tool_mock(Arc::clone(&chat_body)).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        slots_total = 1
+        primary_slots = [0]
+
+        [[route]]
+        name = "anthropic-messages"
+        match_path = "/v1/messages"
+        protocol = "anthropic"
+        target_worker = "gpu-primary"
+        slot_class = "primary"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let anthropic = http_post(
+        loom_addr,
+        "/v1/messages",
+        r#"{"model":"qwen","max_tokens":16,"tools":[{"name":"lookup","description":"find","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"find loom"}]}"#,
+    )
+    .await;
+    assert!(anthropic.contains("200"), "{anthropic}");
+    assert!(anthropic.contains("\"type\":\"tool_use\""), "{anthropic}");
+    assert!(anthropic.contains("lookup"), "{anthropic}");
+    let forwarded = chat_body.lock().unwrap().clone();
+    assert!(
+        forwarded.contains("\"tools\""),
+        "expected tools in upstream body: {forwarded}"
+    );
+    assert!(
+        forwarded.contains("\"name\":\"lookup\"") || forwarded.contains("\"name\": \"lookup\""),
+        "expected lookup tool in upstream body: {forwarded}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_stream_emits_before_upstream_finishes() {
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chat = spawn_delayed_sse_mock(Arc::clone(&finished)).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        slots_total = 1
+        primary_slots = [0]
+
+        [[route]]
+        name = "anthropic-messages"
+        match_path = "/v1/messages"
+        protocol = "anthropic"
+        target_worker = "gpu-primary"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let mut stream = TcpStream::connect(loom_addr).await.unwrap();
+    let body = r#"{"model":"qwen","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let req = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < deadline {
+        let mut buf = vec![0u8; 1024];
+        match tokio::time::timeout(Duration::from_millis(50), stream.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if seen.contains("text_delta") || seen.contains("content_block_delta") {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {}
+        }
+    }
+    assert!(
+        seen.contains("text_delta") || seen.contains("content_block_delta"),
+        "expected an Anthropic token event before the upstream body ended: {seen}"
+    );
+    assert!(
+        !finished.load(std::sync::atomic::Ordering::Relaxed),
+        "daemon waited for the full upstream body before emitting Anthropic events: {seen}"
+    );
+}
+
+#[tokio::test]
 async fn spill_save_restore_against_mock_slots() {
     let slots = spawn_slot_mock().await;
     let loom_addr = free_addr().await;
@@ -166,6 +308,168 @@ async fn spill_save_restore_against_mock_slots() {
     )
     .await;
     assert!(again.contains("200"), "{again}");
+}
+
+#[tokio::test]
+async fn spill_evict_drops_scheduler_entries() {
+    let slots = spawn_slot_mock().await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let spill_dir = std::env::temp_dir().join(format!("loom-spill-evict-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&spill_dir);
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [spill]
+        dir = "{spill}"
+        max_bytes = "1 MiB"
+        min_tokens_to_spill = 1
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{slots}"
+        slots_total = 2
+        primary_slots = [0, 1]
+        ephemeral_slots = []
+        slot_save_path = "{spill}"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        slot_class = "primary"
+        "#,
+        spill = spill_dir.display()
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+
+    let long = "token ".repeat(32);
+    for session in ["s1", "s2", "s3"] {
+        let body = format!(
+            r#"{{"model":"qwen","max_tokens":32,"messages":[{{"role":"user","content":"{long}{session}"}}]}}"#
+        );
+        let resp = http_post_headers(
+            loom_addr,
+            "/v1/chat/completions",
+            &body,
+            &format!("X-Loom-Session: {session}\r\n"),
+        )
+        .await;
+        assert!(resp.contains("200"), "{session} {resp}");
+    }
+    let listed = http_get(loom_addr, "/v1/admin/slots").await;
+    assert!(listed.contains("spilled"), "{listed}");
+    for line in listed.lines() {
+        if let Some(rest) = line.split("spilled ").nth(1) {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() {
+                std::fs::write(spill_dir.join(name), b"checkpoint").unwrap();
+            }
+        }
+    }
+    let evicted = http_post(loom_addr, "/v1/admin/spill/evict", "").await;
+    assert!(evicted.contains("200"), "{evicted}");
+    let after = http_get(loom_addr, "/v1/admin/slots").await;
+    assert!(
+        !after.contains("spilled"),
+        "scheduler still tracks evicted spill files: {after}"
+    );
+    let resume = http_post_headers(
+        loom_addr,
+        "/v1/chat/completions",
+        &format!(
+            r#"{{"model":"qwen","max_tokens":32,"messages":[{{"role":"user","content":"{long}s1"}}]}}"#
+        ),
+        "X-Loom-Session: s1\r\n",
+    )
+    .await;
+    assert!(resume.contains("200"), "{resume}");
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[tokio::test]
+async fn memory_stage2_unloads_and_exports_metrics() {
+    let unloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chat = spawn_unload_mock(Arc::clone(&unloaded)).await;
+    let loom_addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let cfg = format!(
+        r#"
+        [server]
+        listen_tcp = "{loom_addr}"
+        listen_uds = ""
+        metrics_addr = "{metrics_addr}"
+        slab_pool_mb = 8
+        slab_bytes = 65536
+
+        [memory_guard]
+        enabled = true
+        psi_trigger = "some 150000 1000000"
+        sys_mem_soft_gib = 20
+        sys_mem_idle_shed_gib = 14
+        sys_mem_emergency_gib = 10
+        nvme_spill_enabled = false
+
+        [[worker]]
+        id = "gpu-primary"
+        kind = "llama_server_http"
+        endpoint = "http://{chat}"
+        slots_total = 1
+        unload_path = "/models/unload"
+
+        [[route]]
+        name = "primary-coding"
+        default = true
+        target_worker = "gpu-primary"
+        "#
+    );
+    let config = Config::from_toml_str(&cfg).unwrap();
+    let daemon = Arc::new(loomd::Daemon::new(config).unwrap());
+    tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let _ = daemon.run().await;
+        }
+    });
+    wait_health(loom_addr).await;
+    let resp = http_post(
+        loom_addr,
+        "/v1/admin/memory-budget",
+        r#"{"available_gib":12}"#,
+    )
+    .await;
+    assert!(resp.contains("200"), "{resp}");
+    assert!(resp.contains("stage=2"), "{resp}");
+    for _ in 0..25 {
+        if unloaded.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        unloaded.load(std::sync::atomic::Ordering::Relaxed),
+        "stage 2 should POST unload_path"
+    );
+    let metrics = http_get(metrics_addr, "/metrics").await;
+    assert!(
+        metrics.contains("loom_memory_pressure_stage 2"),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]
@@ -369,6 +673,89 @@ async fn spawn_mock(
     addr
 }
 
+async fn spawn_unload_mock(unloaded: Arc<std::sync::atomic::AtomicBool>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let unloaded = Arc::clone(&unloaded);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/models/unload") {
+                    unloaded.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let body = "{\"ok\":true}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_tool_mock(captured: Arc<std::sync::Mutex<String>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                *captured.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = r#"{"id":"chat","choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"loom\"}"}}]}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_delayed_sse_mock(finished: Arc<std::sync::atomic::AtomicBool>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let finished = Arc::clone(&finished);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let _ = stream.read(&mut buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(headers.as_bytes()).await;
+                let first = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+                let chunk = format!("{:x}\r\n{first}\r\n", first.len());
+                let _ = stream.write_all(chunk.as_bytes()).await;
+                let _ = stream.flush().await;
+                sleep(Duration::from_millis(400)).await;
+                let rest =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n";
+                let chunk = format!("{:x}\r\n{rest}\r\n0\r\n\r\n", rest.len());
+                let _ = stream.write_all(chunk.as_bytes()).await;
+                finished.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    });
+    addr
+}
+
 async fn spawn_slot_mock() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -416,6 +803,15 @@ async fn wait_health(addr: SocketAddr) {
         sleep(Duration::from_millis(20)).await;
     }
     panic!("loomd did not become healthy");
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 async fn http_post(addr: SocketAddr, path: &str, body: &str) -> String {

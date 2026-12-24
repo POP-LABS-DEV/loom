@@ -1243,6 +1243,20 @@ mod tests {
     }
 
     #[test]
+    fn production_systemone_route_names_gpu_kev_fallback() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../loom.toml");
+        let cfg = Config::load(path).unwrap();
+        let route = cfg
+            .route
+            .iter()
+            .find(|route| route.name == "systemone-gateway")
+            .expect("systemone-gateway");
+        assert_eq!(route.fallback_worker.as_deref(), Some("gpu-kev"));
+        let kev = cfg.worker("gpu-kev").unwrap();
+        assert!(!kev.is_loadable());
+    }
+
+    #[test]
     fn unknown_group_fails_validate() {
         let err = Config::from_toml_str(
             r#"
