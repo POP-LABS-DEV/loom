@@ -437,6 +437,8 @@ pub struct WorkerConfig {
     pub n_ctx: Option<u32>,
     pub n_gpu_layers: Option<i32>,
     #[serde(default)]
+    pub speculation_profile: Option<SpeculationProfile>,
+    #[serde(default)]
     pub command: Vec<String>,
     pub health_path: Option<String>,
     pub ttl_s: Option<u64>,
@@ -464,6 +466,33 @@ pub enum SpecEngineKind {
     #[default]
     Llama,
     Mock,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeculationProfile {
+    #[default]
+    XdnaSuffix,
+    Mtp,
+    Eagle3,
+    Dflash2,
+    NgramCache,
+}
+
+impl SpeculationProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::XdnaSuffix => "xdna-suffix",
+            Self::Mtp => "mtp",
+            Self::Eagle3 => "eagle3",
+            Self::Dflash2 => "dflash2",
+            Self::NgramCache => "ngram-cache",
+        }
+    }
+
+    pub fn is_available(self) -> bool {
+        matches!(self, Self::XdnaSuffix | Self::NgramCache)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -918,10 +947,25 @@ impl WorkerConfig {
     }
 
     pub fn needs_npu(&self) -> bool {
+        if self.kind == WorkerKind::LocalSpecFfi
+            && self.speculation_profile() == SpeculationProfile::NgramCache
+        {
+            return self.device_class == Some(DeviceClass::XDNA0)
+                || self.target_device == Some(DeviceClass::XDNA0);
+        }
         self.device_class == Some(DeviceClass::XDNA0)
             || self.draft_device == Some(DeviceClass::XDNA0)
             || self.kind == WorkerKind::FlmSystemoneHttp
             || self.xclbin_owner.is_some()
+    }
+
+    pub fn speculation_profile(&self) -> SpeculationProfile {
+        self.speculation_profile.unwrap_or_default()
+    }
+
+    pub fn uses_draft_model(&self) -> bool {
+        self.kind == WorkerKind::LocalSpecFfi
+            && self.speculation_profile() != SpeculationProfile::NgramCache
     }
 
     pub fn spec_engine(&self) -> SpecEngineKind {
@@ -960,7 +1004,14 @@ impl WorkerConfig {
             .target_model
             .as_deref()
             .is_none_or(|path| path.is_empty())
-            || self
+        {
+            return Err(ConfigError::Invalid(format!(
+                "worker {} needs target_model",
+                self.id
+            )));
+        }
+        if self.uses_draft_model()
+            && self
                 .draft_model
                 .as_deref()
                 .is_none_or(|path| path.is_empty())
@@ -1549,6 +1600,75 @@ mod tests {
                 .iter()
                 .all(|route| route.match_path.as_deref() != Some("/v1/rerank")
                     && route.match_path.as_deref() != Some("/v1/audio/transcriptions"))
+        );
+        let hybrid = cfg.worker("hybrid-spec").unwrap();
+        assert_eq!(hybrid.speculation_profile(), SpeculationProfile::XdnaSuffix);
+    }
+
+    #[test]
+    fn speculation_profile_names_parse() {
+        for (name, profile) in [
+            ("xdna-suffix", SpeculationProfile::XdnaSuffix),
+            ("mtp", SpeculationProfile::Mtp),
+            ("eagle3", SpeculationProfile::Eagle3),
+            ("dflash2", SpeculationProfile::Dflash2),
+            ("ngram-cache", SpeculationProfile::NgramCache),
+        ] {
+            let cfg = Config::from_toml_str(&format!(
+                r#"
+                [server]
+                listen_tcp = "127.0.0.1:8080"
+
+                [[worker]]
+                id = "gpu-primary"
+                kind = "llama_server_http"
+                endpoint = "http://127.0.0.1:8081"
+
+                [[worker]]
+                id = "hybrid-spec"
+                kind = "local_spec_ffi"
+                engine = "mock"
+                speculation_profile = "{name}"
+
+                [[route]]
+                name = "primary-coding"
+                default = true
+                target_worker = "gpu-primary"
+                "#
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.worker("hybrid-spec").unwrap().speculation_profile(),
+                profile
+            );
+        }
+        let err = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+
+            [[worker]]
+            id = "hybrid-spec"
+            kind = "local_spec_ffi"
+            engine = "mock"
+            speculation_profile = "not-a-profile"
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("speculation_profile")
+                || err.to_string().contains("unknown variant"),
+            "{err}"
         );
     }
 

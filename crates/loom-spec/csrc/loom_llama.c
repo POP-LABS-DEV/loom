@@ -252,8 +252,8 @@ loom_llama * loom_llama_open(const loom_llama_config * cfg, char * err, size_t e
     struct llama_model_params mparams_dft;
     struct llama_context_params cparams;
 
-    if (!cfg || !cfg->target_model || !cfg->draft_model) {
-        set_err(err, err_len, "target_model and draft_model are required");
+    if (!cfg || !cfg->target_model || !cfg->target_model[0]) {
+        set_err(err, err_len, "target_model is required");
         return NULL;
     }
     if (!cfg->llama_lib_dir || !cfg->llama_lib_dir[0]) {
@@ -272,7 +272,8 @@ loom_llama * loom_llama_open(const loom_llama_config * cfg, char * err, size_t e
         loom_llama_close(ctx);
         return NULL;
     }
-    if (fill_devices(cfg->draft_device, ctx->dft_devs, err, err_len) != 0) {
+    if (cfg->draft_model && cfg->draft_model[0]
+        && fill_devices(cfg->draft_device, ctx->dft_devs, err, err_len) != 0) {
         loom_llama_close(ctx);
         return NULL;
     }
@@ -294,11 +295,13 @@ loom_llama * loom_llama_open(const loom_llama_config * cfg, char * err, size_t e
         loom_llama_close(ctx);
         return NULL;
     }
-    ctx->draft_model = llama_model_load_from_file(cfg->draft_model, mparams_dft);
-    if (!ctx->draft_model) {
-        set_err(err, err_len, "failed to load draft model");
-        loom_llama_close(ctx);
-        return NULL;
+    if (cfg->draft_model && cfg->draft_model[0]) {
+        ctx->draft_model = llama_model_load_from_file(cfg->draft_model, mparams_dft);
+        if (!ctx->draft_model) {
+            set_err(err, err_len, "failed to load draft model");
+            loom_llama_close(ctx);
+            return NULL;
+        }
     }
 
     cparams = llama_context_default_params();
@@ -310,19 +313,23 @@ loom_llama * loom_llama_open(const loom_llama_config * cfg, char * err, size_t e
     cparams.n_outputs_max = 32;
     cparams.n_outputs_max_per_seq = 32;
     ctx->target_ctx = llama_init_from_model(ctx->target_model, cparams);
-    cparams.n_outputs_max = 1;
-    cparams.n_outputs_max_per_seq = 1;
-    ctx->draft_ctx = llama_init_from_model(ctx->draft_model, cparams);
-    if (!ctx->target_ctx || !ctx->draft_ctx) {
+    if (ctx->draft_model) {
+        cparams.n_outputs_max = 1;
+        cparams.n_outputs_max_per_seq = 1;
+        ctx->draft_ctx = llama_init_from_model(ctx->draft_model, cparams);
+    }
+    if (!ctx->target_ctx || (ctx->draft_model && !ctx->draft_ctx)) {
         set_err(err, err_len, "failed to create llama contexts");
         loom_llama_close(ctx);
         return NULL;
     }
 
     ctx->target_smpl = llama_sampler_init_greedy();
-    ctx->draft_smpl = llama_sampler_init_greedy();
     ctx->target_batch = llama_batch_ext_init(ctx->target_ctx);
-    ctx->draft_batch = llama_batch_ext_init(ctx->draft_ctx);
+    if (ctx->draft_ctx) {
+        ctx->draft_smpl = llama_sampler_init_greedy();
+        ctx->draft_batch = llama_batch_ext_init(ctx->draft_ctx);
+    }
     return ctx;
 }
 
@@ -409,7 +416,7 @@ int32_t loom_llama_apply_chat(loom_llama * ctx, const char ** roles, const char 
 }
 
 int32_t loom_llama_reset(loom_llama * ctx) {
-    if (!ctx || !ctx->target_ctx || !ctx->draft_ctx) {
+    if (!ctx || !ctx->target_ctx) {
         return -1;
     }
     if (wait_draft_sync(ctx) != 0) {
@@ -422,7 +429,9 @@ int32_t loom_llama_reset(loom_llama * ctx) {
         fprintf(stderr, "loom-spec ffi verify_target_ms=%.1f align_ms=%.1f\n", ctx->verify_target_ms, ctx->align_ms);
     }
     llama_memory_clear(llama_get_memory(ctx->target_ctx), true);
-    llama_memory_clear(llama_get_memory(ctx->draft_ctx), true);
+    if (ctx->draft_ctx) {
+        llama_memory_clear(llama_get_memory(ctx->draft_ctx), true);
+    }
     ctx->n_past_target = 0;
     ctx->n_past_draft = 0;
     ctx->draft_last_token = -1;
@@ -439,7 +448,7 @@ int32_t loom_llama_prefill(loom_llama * ctx, const int32_t * tokens, int32_t n_t
     if (loom_llama_reset(ctx) != 0) {
         return -1;
     }
-    if (with_draft) {
+    if (with_draft && ctx->draft_ctx) {
         /* Start draft prefill first so it overlaps the target prompt pass. */
         free(ctx->draft_prefill_tokens);
         ctx->draft_prefill_tokens = malloc((size_t) n_tokens * sizeof(int32_t));
@@ -517,6 +526,9 @@ int32_t loom_llama_sync_draft(loom_llama * ctx, const int32_t * tokens, int32_t 
     if (!ctx || !tokens || n_tokens <= 0) {
         return -1;
     }
+    if (!ctx->draft_ctx) {
+        return 0;
+    }
     if (wait_draft_sync(ctx) != 0) {
         return -1;
     }
@@ -546,6 +558,9 @@ int32_t loom_llama_draft(loom_llama * ctx, int32_t k, int32_t * out, int32_t max
     int32_t n = 0;
     if (!ctx || !out || k <= 0 || max_out <= 0 || !ctx->ready_logits) {
         return -1;
+    }
+    if (!ctx->draft_ctx) {
+        return 0;
     }
     if (wait_draft_sync(ctx) != 0) {
         return -1;

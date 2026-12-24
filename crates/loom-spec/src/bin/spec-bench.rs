@@ -61,6 +61,7 @@ fn main() {
         xdna_backend: args.xdna_backend,
         n_ctx: Some(args.n_ctx),
         n_gpu_layers: Some(-1),
+        speculation_profile: None,
         command: Vec::new(),
         health_path: None,
         ttl_s: None,

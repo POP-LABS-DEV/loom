@@ -242,6 +242,7 @@ command = [
 id = "hybrid-spec"
 kind = "local_spec_ffi"
 engine = "llama"
+speculation_profile = "xdna-suffix"
 group = "local-llm"
 ttl_s = 1800
 target_model = "$HOME/.cache/xdna/models/qwen2.5-72b-instruct-q4_k_m-00001-of-00012.gguf"

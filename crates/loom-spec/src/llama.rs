@@ -2,7 +2,7 @@ use crate::chat::ChatMessage;
 use crate::engine::SpecEngine;
 use crate::error::SpecError;
 use crate::verify::VerifyOutcome;
-use loom_core::WorkerConfig;
+use loom_core::{SpeculationProfile, WorkerConfig};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr;
@@ -93,7 +93,11 @@ impl LlamaEngine {
         )?;
         let xdna_backend = c_opt(worker.xdna_backend.as_deref())?;
         let target_model = c_req(worker.target_model.as_deref(), "target_model")?;
-        let draft_model = c_req(worker.draft_model.as_deref(), "draft_model")?;
+        let draft_model = if worker.speculation_profile() == SpeculationProfile::NgramCache {
+            None
+        } else {
+            Some(c_req(worker.draft_model.as_deref(), "draft_model")?)
+        };
         let target_device = CString::new(worker.device_header()).map_err(cstr_err)?;
         let draft_device = CString::new(
             worker
@@ -108,7 +112,10 @@ impl LlamaEngine {
             ggml_backend_dir: opt_ptr(&ggml_backend_dir),
             xdna_backend: opt_ptr(&xdna_backend),
             target_model: target_model.as_ptr(),
-            draft_model: draft_model.as_ptr(),
+            draft_model: draft_model
+                .as_ref()
+                .map(|value| value.as_ptr())
+                .unwrap_or(ptr::null()),
             target_device: target_device.as_ptr(),
             draft_device: draft_device.as_ptr(),
             n_ctx: worker.n_ctx.unwrap_or(4096),

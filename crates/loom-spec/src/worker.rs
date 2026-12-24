@@ -6,13 +6,15 @@ use crate::chat::{
 use crate::engine::{MockEngine, SpecEngine};
 use crate::error::SpecError;
 use crate::llama::LlamaEngine;
+use crate::ngram::NgramCache;
 use crate::suffix::SuffixAutomaton;
-use loom_core::{SpecEngineKind, WorkerConfig};
+use loom_core::{SpecEngineKind, SpeculationProfile, WorkerConfig};
 use std::sync::Mutex;
 
 pub struct SpecWorker {
     config: WorkerConfig,
     engine: Mutex<Option<Box<dyn SpecEngine>>>,
+    ngrams: Mutex<NgramCache>,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +28,7 @@ impl SpecWorker {
         Self {
             config,
             engine: Mutex::new(None),
+            ngrams: Mutex::new(NgramCache::new()),
         }
     }
 
@@ -40,6 +43,9 @@ impl SpecWorker {
             engine.unload();
             *slot = None;
         }
+        if let Ok(mut cache) = self.ngrams.lock() {
+            *cache = NgramCache::new();
+        }
     }
 
     pub fn loaded(&self) -> bool {
@@ -47,6 +53,7 @@ impl SpecWorker {
     }
 
     pub fn load(&self) -> Result<(), SpecError> {
+        ensure_profile_available(&self.config)?;
         let mut slot = self
             .engine
             .lock()
@@ -63,6 +70,7 @@ impl SpecWorker {
         mut on_token: impl FnMut(&GenerateEvent),
     ) -> Result<GenerateResult, SpecError> {
         let request = parse_chat_request(body)?;
+        ensure_profile_available(&self.config)?;
         let mut slot = self
             .engine
             .lock()
@@ -71,11 +79,16 @@ impl SpecWorker {
             *slot = Some(open_engine(&self.config)?);
         }
         let engine = slot.as_mut().expect("engine");
+        let mut ngrams = self
+            .ngrams
+            .lock()
+            .map_err(|_| SpecError::msg("ngram cache lock poisoned"))?;
         generate_with(
             engine.as_mut(),
             &self.config,
             &request,
             GenerateMode::Speculative,
+            &mut ngrams,
             &mut on_token,
         )
     }
@@ -86,6 +99,7 @@ impl SpecWorker {
         mut on_token: impl FnMut(&GenerateEvent),
     ) -> Result<GenerateResult, SpecError> {
         let request = parse_chat_request(body)?;
+        ensure_profile_available(&self.config)?;
         let mut slot = self
             .engine
             .lock()
@@ -94,11 +108,16 @@ impl SpecWorker {
             *slot = Some(open_engine(&self.config)?);
         }
         let engine = slot.as_mut().expect("engine");
+        let mut ngrams = self
+            .ngrams
+            .lock()
+            .map_err(|_| SpecError::msg("ngram cache lock poisoned"))?;
         generate_with(
             engine.as_mut(),
             &self.config,
             &request,
             GenerateMode::Greedy,
+            &mut ngrams,
             &mut on_token,
         )
     }
@@ -138,7 +157,20 @@ pub struct GenerateResult {
     pub finish: &'static str,
 }
 
+fn ensure_profile_available(config: &WorkerConfig) -> Result<(), SpecError> {
+    let profile = config.speculation_profile();
+    if profile.is_available() {
+        Ok(())
+    } else {
+        Err(SpecError::msg(format!(
+            "speculation profile {} is not available",
+            profile.as_str()
+        )))
+    }
+}
+
 fn open_engine(config: &WorkerConfig) -> Result<Box<dyn SpecEngine>, SpecError> {
+    ensure_profile_available(config)?;
     match config.spec_engine() {
         SpecEngineKind::Mock => Ok(Box::new(MockEngine::new())),
         SpecEngineKind::Llama => Ok(Box::new(LlamaEngine::open(config)?)),
@@ -156,14 +188,17 @@ fn generate_with(
     config: &WorkerConfig,
     request: &ChatRequest,
     mode: GenerateMode,
+    ngrams: &mut NgramCache,
     on_token: &mut impl FnMut(&GenerateEvent),
 ) -> Result<GenerateResult, SpecError> {
     engine.reset()?;
     let prompt = engine.apply_chat(&request.messages)?;
     let prompt_tokens = engine.tokenize(&prompt)?;
     let trace = std::env::var_os("LOOM_SPEC_TRACE").is_some();
+    let profile = config.speculation_profile();
+    let ngram_only = profile == SpeculationProfile::NgramCache;
     let prefill_started = std::time::Instant::now();
-    if mode == GenerateMode::Greedy {
+    if mode == GenerateMode::Greedy || ngram_only {
         engine.prefill_target(&prompt_tokens)?;
     } else {
         engine.prefill(&prompt_tokens)?;
@@ -171,6 +206,7 @@ fn generate_with(
     let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.0;
 
     let mut history = prompt_tokens;
+    ngrams.observe(&history);
     let mut sam = SuffixAutomaton::from_tokens(&history);
     let mut adaptive = AdaptiveK::new(config.spec_k_min(), config.spec_k_max());
     let mut produced = 0u32;
@@ -191,7 +227,9 @@ fn generate_with(
             emitted.push(token);
         } else {
             let k = adaptive.k();
-            let mut draft = if config.prompt_lookup() {
+            let mut draft = if ngram_only {
+                ngrams.propose(&history, k as usize)
+            } else if config.prompt_lookup() {
                 sam.propose(k as usize)
             } else {
                 Vec::new()
@@ -199,7 +237,7 @@ fn generate_with(
             if !draft.is_empty() {
                 lookup_steps += 1;
             }
-            if draft.is_empty() {
+            if draft.is_empty() && !ngram_only {
                 let started = std::time::Instant::now();
                 let sync_started = std::time::Instant::now();
                 engine.sync_draft(&history)?;
@@ -242,6 +280,7 @@ fn generate_with(
             let piece = engine.detokenize(&[token])?;
             history.push(token);
             sam.extend(token);
+            ngrams.observe(&history);
             produced += 1;
             on_token(&GenerateEvent { text: piece, token });
             if eog {
@@ -257,7 +296,7 @@ fn generate_with(
         if stop {
             break;
         }
-        if mode == GenerateMode::Speculative {
+        if mode == GenerateMode::Speculative && !ngram_only {
             let sync_started = std::time::Instant::now();
             engine.sync_draft(&history)?;
             sync_ms += sync_started.elapsed().as_secs_f64() * 1000.0;
@@ -295,8 +334,8 @@ mod tests {
     use super::*;
     use loom_core::WorkerKind;
 
-    fn mock_worker() -> SpecWorker {
-        SpecWorker::new(WorkerConfig {
+    fn mock_config() -> WorkerConfig {
+        WorkerConfig {
             id: "hybrid-spec".into(),
             kind: WorkerKind::LocalSpecFfi,
             endpoint: None,
@@ -323,6 +362,7 @@ mod tests {
             xdna_backend: None,
             n_ctx: None,
             n_gpu_layers: None,
+            speculation_profile: None,
             command: Vec::new(),
             health_path: None,
             ttl_s: None,
@@ -330,7 +370,11 @@ mod tests {
             resident: false,
             loadable: true,
             env: Default::default(),
-        })
+        }
+    }
+
+    fn mock_worker() -> SpecWorker {
+        SpecWorker::new(mock_config())
     }
 
     #[test]
@@ -364,5 +408,37 @@ mod tests {
             .generate(body, |event| spec.push(event.token))
             .unwrap();
         assert_eq!(greedy, spec);
+    }
+
+    #[test]
+    fn ngram_cache_mock_generates_without_draft_model() {
+        let mut config = mock_config();
+        config.speculation_profile = Some(SpeculationProfile::NgramCache);
+        config.draft_model = None;
+        config.draft_device = None;
+        let worker = SpecWorker::new(config);
+        let json = worker
+            .complete_json(
+                br#"{"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+            )
+            .unwrap();
+        let text = String::from_utf8(json).unwrap();
+        assert!(text.contains("loom"), "{text}");
+    }
+
+    #[test]
+    fn missing_speculation_backend_fails_closed() {
+        let mut config = mock_config();
+        config.speculation_profile = Some(SpeculationProfile::Mtp);
+        let worker = SpecWorker::new(config);
+        let err = worker
+            .complete_json(
+                br#"{"model":"mock","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+            )
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("mtp"), "{message}");
+        assert!(message.contains("not available"), "{message}");
+        assert!(!worker.loaded());
     }
 }
