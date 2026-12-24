@@ -26,6 +26,7 @@ loom-wire = { path = "crates/loom-wire" }
 loom-backend = { path = "crates/loom-backend" }
 loom-metrics = { path = "crates/loom-metrics" }
 loom-arbiter = { path = "crates/loom-arbiter" }
+loom-spec = { path = "crates/loom-spec" }
 
 anyhow = "1"
 blake3 = "1"
@@ -59,6 +60,7 @@ tokio = { version = "1", features = [
   "sync",
   "time",
   "fs",
+  "process",
 ] }
 toml = "0.8"
 tracing = "0.1"
