@@ -4,9 +4,10 @@ mod config;
 mod route;
 
 pub use config::{
-    ClassifyPolicy, Config, ConfigError, DeviceClass, HeaderConfig, MemoryGuardConfig,
+    ClassifyPolicy, Config, ConfigError, DeviceClass, GroupConfig, HeaderConfig, MemoryGuardConfig,
     NpuArbiterConfig, NpuPriority, RadixConfig, RouteConfig, RouteProtocol, ServerConfig,
-    SlotClass, SpillConfig, WorkerConfig, WorkerKind, parse_byte_size,
+    SlotClass, SpecEngineKind, SpillConfig, SupervisorConfig, WorkerConfig, WorkerKind,
+    expand_home_str, parse_byte_size,
 };
 pub use route::{RouteDecision, RouteFacts, match_route};
 

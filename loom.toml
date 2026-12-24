@@ -1,5 +1,5 @@
 # Machine config for this Strix Halo laptop.
-# llama-swap currently owns 127.0.0.1:8080. Stop it before binding loomd there.
+# loomd owns 127.0.0.1:8080. Backends stay unloaded until started.
 
 [server]
 listen_tcp = "127.0.0.1:8080"
@@ -43,6 +43,23 @@ nvme_spill_fallback_dir = "/var/tmp/loom-slots"
 nvme_spill_enabled = false
 notify_on_stage3 = true
 
+[supervisor]
+default_ttl_s = 1800
+health_timeout_s = 180
+
+[[group]]
+id = "local-llm"
+exclusive = true
+
+[[group]]
+id = "resident"
+exclusive = false
+
+[[group]]
+id = "npu-systemone"
+exclusive = false
+
+# Chat
 [[worker]]
 id = "gpu-primary"
 kind = "llama_server_http"
@@ -51,8 +68,87 @@ slots_total = 4
 primary_slots = [0, 1]
 ephemeral_slots = [2, 3]
 slot_save_path = "/run/loom/slots"
-models = ["qwen3.8-flash-next-uncensored"]
+models = ["gemma-4-31b-heretic"]
+aliases = ["gemma", "general", "social", "uncensored"]
+group = "local-llm"
+ttl_s = 1800
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8081",
+  "-m", "$HOME/Models/LLMs/gemma-4-31b-heretic/gemma-4-31B-it-uncensored-heretic-Q6_K.gguf",
+  "-ngl", "999", "-fa", "on", "-lm", "none", "-ctk", "q8_0", "-ctv", "q8_0",
+  "-b", "2048", "-ub", "512", "--jinja",
+  "-c", "32768", "--parallel", "4", "--cache-prompt", "--slots",
+  "--slot-save-path", "/run/loom/slots",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "64",
+]
 
+[[worker]]
+id = "gpu-qwen"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8085"
+slots_total = 4
+primary_slots = [0, 1]
+ephemeral_slots = [2, 3]
+slot_save_path = "/run/loom/slots"
+models = ["qwen3.8-flash-next-uncensored"]
+aliases = ["qwen3.8-flash-next", "coder", "coding", "qwen"]
+group = "local-llm"
+loadable = false
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8085",
+  "-m", "$HOME/Models/LLMs/qwen3.8-flash-next-uncensored/Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00001-of-00003.gguf",
+  "-ngl", "999", "-fa", "on", "-lm", "none",
+  "-c", "65536", "--parallel", "4", "--jinja",
+  "--cache-prompt", "--slots", "--slot-save-path", "/run/loom/slots",
+]
+
+# Embeddings
+[[worker]]
+id = "gpu-embed-8b"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8082"
+models = ["qwen3-embedding-8b"]
+aliases = ["embed", "embeddings", "embed8"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8082",
+  "-m", "$HOME/Models/LLMs/qwen3-embedding-8b/Qwen3-Embedding-8B-Q8_0.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "--embedding", "--pooling", "last",
+  "-c", "32768", "-b", "8192", "-ub", "8192",
+]
+
+[[worker]]
+id = "gpu-embed-4b"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8084"
+models = ["qwen3-embedding-4b"]
+aliases = ["embed4", "embed-fast"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8084",
+  "-m", "$HOME/Models/LLMs/qwen3-embedding-4b/Qwen3-Embedding-4B-Q8_0.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "--embedding", "--pooling", "last",
+  "-c", "32768", "-b", "8192", "-ub", "8192",
+]
+
+# SystemOne: NPU primary, then GPU decision models.
+# These workers answer POST /v1/systemone. They are not chat models.
 [[worker]]
 id = "npu-systemone"
 kind = "flm_systemone_http"
@@ -60,12 +156,83 @@ endpoint = "http://127.0.0.1:52625"
 device_class = "XDNA0"
 xclbin_owner = "flm"
 models = ["d1-omni:2b"]
+aliases = ["d1-omni", "flm"]
+group = "npu-systemone"
+ttl_s = 1800
+health_path = "/health"
+env = { FLM_DISABLE_UPDATE_CHECK = "1" }
+command = [
+  "$HOME/.local/bin/flm",
+  "serve", "--decision", "d1-omni:2b",
+  "--host", "127.0.0.1", "--port", "52625",
+]
+
+[[worker]]
+id = "gpu-kev"
+kind = "systemone_http"
+endpoint = "http://127.0.0.1:8086"
+device_class = "ROCm0"
+models = ["kev-4b"]
+aliases = ["kev", "router"]
+loadable = false
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8086",
+  "-m", "$HOME/Models/SystemOnes/kev-4b/Kev-4B-Q8_0.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "-c", "16384", "-b", "2048", "-ub", "512",
+]
+
+[[worker]]
+id = "gpu-mammoth"
+kind = "systemone_http"
+endpoint = "http://127.0.0.1:8083"
+device_class = "ROCm0"
+models = ["mammoth-1"]
+aliases = ["decider", "mammoth", "systemone"]
+group = "local-llm"
+ttl_s = 300
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
+command = [
+  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
+  "--host", "127.0.0.1", "--port", "8083",
+  "-m", "$HOME/Models/SystemOnes/mammoth-1/mammoth-1-Q4_K_M-systemone.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "-c", "16384", "-b", "2048", "-ub", "512",
+]
+
+[[worker]]
+id = "hybrid-spec"
+kind = "local_spec_ffi"
+engine = "llama"
+group = "local-llm"
+ttl_s = 1800
+target_model = "$HOME/.cache/xdna/models/qwen2.5-72b-instruct-q4_k_m-00001-of-00012.gguf"
+draft_model = "$HOME/.cache/xdna/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+target_device = "ROCm0"
+draft_device = "XDNA0"
+xclbin_owner = "ggml-xdna"
+npu_priority = "interactive"
+k_min = 1
+k_max = 8
+enable_prompt_lookup = true
+llama_lib_dir = "$HOME/Engineering/llama.cpp/build/bin"
+ggml_backend_dir = "$HOME/Engineering/llama.cpp/build/bin"
+xdna_backend = "$HOME/Engineering/xdna/build/libggml-xdna.so"
+n_ctx = 2048
+n_gpu_layers = 999
+models = ["qwen2.5-72b-spec"]
+aliases = ["hybrid-spec", "spec", "qwen2.5-72b"]
 
 [[route]]
 name = "systemone-gateway"
 match_path = "/v1/systemone"
 protocol = "systemone"
 target_worker = "npu-systemone"
+fallback_worker = "gpu-kev"
 respect_priority_header = true
 
 [[route]]
@@ -73,12 +240,14 @@ name = "systemone-models"
 match_path_prefix = "/v1/systemone/"
 protocol = "systemone"
 target_worker = "npu-systemone"
+fallback_worker = "gpu-kev"
 
 [[route]]
 name = "systemone-decisions"
 match_path = "/v1/decisions"
 protocol = "systemone"
 target_worker = "npu-systemone"
+fallback_worker = "gpu-kev"
 
 [[route]]
 name = "eco-subagent"

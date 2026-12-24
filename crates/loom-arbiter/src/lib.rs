@@ -3,12 +3,17 @@
 use loom_core::{NpuArbiterConfig, NpuPriority};
 use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 use tracing::{info, warn};
+
+pub type ReleaseFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+pub type ReleaseHook = Arc<dyn Fn(String) -> ReleaseFuture + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub enum LeaseError {
@@ -65,6 +70,7 @@ pub struct NpuLeaseManager {
     config: NpuArbiterConfig,
     inner: Mutex<Inner>,
     notify: Notify,
+    release: std::sync::Mutex<Option<ReleaseHook>>,
 }
 
 impl NpuLeaseManager {
@@ -81,7 +87,12 @@ impl NpuLeaseManager {
                 last_handoff_ms: 0,
             }),
             notify: Notify::new(),
+            release: std::sync::Mutex::new(None),
         })
+    }
+
+    pub fn set_release_hook(&self, hook: ReleaseHook) {
+        *self.release.lock().expect("release hook") = Some(hook);
     }
 
     pub fn enabled(&self) -> bool {
@@ -111,27 +122,35 @@ impl NpuLeaseManager {
         match inner.owner.as_deref() {
             None => LeaseDecision::Grant,
             Some(owner) if owner == req.owner => LeaseDecision::Grant,
-            Some(_) => self.conflict_decision(req),
+            Some(_) => self.conflict_decision(req, &inner),
         }
     }
 
-    fn conflict_decision(&self, req: &LeaseRequest) -> LeaseDecision {
+    fn conflict_decision(&self, req: &LeaseRequest, inner: &Inner) -> LeaseDecision {
         let ac = self.on_ac();
         match req.priority {
             NpuPriority::Realtime | NpuPriority::Interactive => {
-                if let Some(worker) = req.fallback_worker.clone() {
-                    LeaseDecision::Fallback {
-                        worker,
-                        reason: if req.priority == NpuPriority::Realtime {
-                            "npu_busy_realtime"
-                        } else {
-                            "npu_busy_spec"
-                        },
+                let holder_interactive = inner
+                    .held
+                    .values()
+                    .any(|lease| lease.priority != NpuPriority::Background);
+                if holder_interactive {
+                    if let Some(worker) = req.fallback_worker.clone() {
+                        LeaseDecision::Fallback {
+                            worker,
+                            reason: if req.priority == NpuPriority::Realtime {
+                                "npu_busy_realtime"
+                            } else {
+                                "npu_busy_spec"
+                            },
+                        }
+                    } else {
+                        LeaseDecision::Defer {
+                            reason: "npu_busy_spec",
+                        }
                     }
                 } else {
-                    LeaseDecision::Defer {
-                        reason: "npu_busy_spec",
-                    }
+                    LeaseDecision::Grant
                 }
             }
             NpuPriority::Background => {
@@ -162,7 +181,7 @@ impl NpuLeaseManager {
                 _ => self.config.drain_ms().max(1),
             });
         loop {
-            {
+            let handoff_owner = {
                 let mut inner = self.inner.lock().await;
                 let same = inner.owner.as_deref() == Some(req.owner.as_str());
                 if inner.owner.is_none() || same {
@@ -185,9 +204,38 @@ impl NpuLeaseManager {
                     );
                     return Ok(LeaseGuard { manager: self, id });
                 }
-                if Instant::now() >= deadline {
+                if inner.inflight == 0 {
+                    inner.handoff_started = Some(Instant::now());
+                    inner.owner.clone()
+                } else if Instant::now() >= deadline {
                     return Err(LeaseError::Timeout);
+                } else {
+                    None
                 }
+            };
+            if let Some(outgoing) = handoff_owner {
+                self.release_owner(&outgoing).await?;
+                if self.device_busy() {
+                    if Instant::now() >= deadline {
+                        return Err(LeaseError::Busy(format!(
+                            "{} still holds {}",
+                            outgoing,
+                            self.config
+                                .device_path
+                                .as_deref()
+                                .unwrap_or("/dev/accel/accel0")
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                let mut inner = self.inner.lock().await;
+                if inner.inflight == 0 && inner.owner.as_deref() == Some(outgoing.as_str()) {
+                    inner.owner = None;
+                }
+                drop(inner);
+                self.notify.notify_waiters();
+                continue;
             }
             let wait = deadline.saturating_duration_since(Instant::now());
             tokio::select! {
@@ -195,6 +243,18 @@ impl NpuLeaseManager {
                 _ = tokio::time::sleep(wait.min(Duration::from_millis(20))) => {}
             }
         }
+    }
+
+    async fn release_owner(&self, owner: &str) -> Result<(), LeaseError> {
+        let hook = self.release.lock().expect("release hook").clone();
+        if let Some(hook) = hook {
+            hook(owner.to_string()).await.map_err(LeaseError::Busy)?;
+        }
+        Ok(())
+    }
+
+    fn device_busy(&self) -> bool {
+        device_refcount_hint(self.config.device_path.as_deref()).is_some_and(|count| count > 0)
     }
 
     pub async fn release_id(&self, id: u64) {
@@ -211,16 +271,31 @@ impl NpuLeaseManager {
     }
 
     pub async fn idle_unload_if_due(&self) {
-        let mut inner = self.inner.lock().await;
+        let inner = self.inner.lock().await;
         if inner.inflight > 0 {
             return;
         }
         let idle = Duration::from_secs(self.config.idle_unload_s());
         if inner.owner.is_some() && inner.last_release.elapsed() >= idle {
-            info!(owner = ?inner.owner, "npu idle; clearing xclbin owner");
-            inner.owner = None;
-            inner.handoff_started = Some(Instant::now());
-            self.notify.notify_waiters();
+            let outgoing = inner.owner.clone();
+            drop(inner);
+            if let Some(owner) = outgoing.as_deref() {
+                info!(owner, "npu idle; releasing xclbin owner");
+                if let Err(err) = self.release_owner(owner).await {
+                    warn!(%err, owner, "npu idle release failed");
+                    return;
+                }
+                if self.device_busy() {
+                    warn!(owner, "npu idle release left the device busy");
+                    return;
+                }
+            }
+            let mut inner = self.inner.lock().await;
+            if inner.inflight == 0 && inner.owner == outgoing {
+                inner.owner = None;
+                inner.handoff_started = Some(Instant::now());
+                self.notify.notify_waiters();
+            }
         }
     }
 
@@ -333,7 +408,35 @@ fn expand_from(base: PathBuf, rest: &str) -> Vec<PathBuf> {
 pub fn device_refcount_hint(device_path: Option<&str>) -> Option<u32> {
     let path = device_path.unwrap_or("/dev/accel/accel0");
     fs::metadata(path).ok()?;
-    Some(0)
+    Some(count_device_openers(path))
+}
+
+fn count_device_openers(device_path: &str) -> u32 {
+    let Ok(proc) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for entry in proc.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str() else {
+            continue;
+        };
+        if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(fd_dir) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = fs::read_link(fd.path())
+                && target == std::path::Path::new(device_path)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
 }
 
 #[cfg(test)]
@@ -439,6 +542,72 @@ mod tests {
                 reason: "battery_deferred",
             }
         );
+        mgr.release_id(held.id()).await;
+    }
+
+    #[tokio::test]
+    async fn handoff_releases_idle_owner() {
+        let dir = std::env::temp_dir().join(format!("loom-handoff-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let power = dir.join("online");
+        fs::write(&power, "1\n").unwrap();
+        let mut config = cfg(power.to_str().unwrap());
+        config.device_path = Some(dir.join("missing-accel").to_string_lossy().into_owned());
+        let mgr = NpuLeaseManager::new(config);
+        let released = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&released);
+        mgr.set_release_hook(Arc::new(move |owner| {
+            let seen = std::sync::Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock().unwrap().push(owner);
+                Ok(())
+            })
+        }));
+        let first = mgr
+            .acquire(LeaseRequest {
+                owner: "flm".into(),
+                priority: NpuPriority::Background,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        mgr.release_id(first.id()).await;
+        let second = mgr
+            .acquire(LeaseRequest {
+                owner: "ggml-xdna".into(),
+                priority: NpuPriority::Interactive,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(released.lock().unwrap().as_slice(), ["flm"]);
+        assert_eq!(mgr.snapshot().await.owner.as_deref(), Some("ggml-xdna"));
+        mgr.release_id(second.id()).await;
+    }
+
+    #[tokio::test]
+    async fn interactive_handoff_grants_when_holder_is_background() {
+        let dir = std::env::temp_dir().join(format!("loom-p1-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let power = dir.join("online");
+        fs::write(&power, "1\n").unwrap();
+        let mgr = NpuLeaseManager::new(cfg(power.to_str().unwrap()));
+        let held = mgr
+            .acquire(LeaseRequest {
+                owner: "flm".into(),
+                priority: NpuPriority::Background,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        let decision = mgr
+            .decide(&LeaseRequest {
+                owner: "ggml-xdna".into(),
+                priority: NpuPriority::Interactive,
+                fallback_worker: Some("gpu-primary".into()),
+            })
+            .await;
+        assert_eq!(decision, LeaseDecision::Grant);
         mgr.release_id(held.id()).await;
     }
 }

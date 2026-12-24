@@ -1,9 +1,11 @@
 //! Layer 3 memory shedding inside loomd.
 
+use crate::supervisor::Supervisor;
 use loom_backend::{HttpClient, post_path};
-use loom_core::{Config, MemoryGuardConfig};
+use loom_core::{Config, MemoryGuardConfig, WorkerKind};
 use loom_metrics::Metrics;
 use loom_radix::SlotScheduler;
+use loom_spec::SpecWorker;
 use loom_wire::SlabPool;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,8 @@ pub struct MemGuard {
     client: HttpClient,
     daemon_config: Config,
     schedulers: Arc<Mutex<std::collections::HashMap<String, SlotScheduler>>>,
+    spec_workers: Arc<std::collections::HashMap<String, Arc<SpecWorker>>>,
+    supervisor: Arc<Supervisor>,
 }
 
 impl MemGuard {
@@ -32,6 +36,8 @@ impl MemGuard {
         metrics: Arc<Metrics>,
         client: HttpClient,
         schedulers: Arc<Mutex<std::collections::HashMap<String, SlotScheduler>>>,
+        spec_workers: Arc<std::collections::HashMap<String, Arc<SpecWorker>>>,
+        supervisor: Arc<Supervisor>,
     ) -> Option<Arc<Self>> {
         let config = daemon_config.memory_guard.clone()?;
         if !config.enabled {
@@ -51,6 +57,8 @@ impl MemGuard {
             client,
             daemon_config,
             schedulers,
+            spec_workers,
+            supervisor,
         }))
     }
 
@@ -141,7 +149,17 @@ impl MemGuard {
     }
 
     async fn stage2(&self) {
+        self.supervisor.unload_all().await;
         for worker in &self.daemon_config.worker {
+            if worker.kind == WorkerKind::LocalSpecFfi {
+                if let Some(spec) = self.spec_workers.get(&worker.id) {
+                    spec.unload();
+                }
+                continue;
+            }
+            if worker.supervised() {
+                continue;
+            }
             let Some(path) = worker.unload_path.as_deref() else {
                 continue;
             };

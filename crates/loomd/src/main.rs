@@ -20,5 +20,5 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config =
         Config::load(&args.config).with_context(|| format!("loading {}", args.config.display()))?;
-    loomd::serve(config).await
+    loomd::serve_from_path(config, Some(args.config)).await
 }

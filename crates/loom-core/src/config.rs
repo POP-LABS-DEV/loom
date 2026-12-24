@@ -45,6 +45,34 @@ pub struct Config {
     pub worker: Vec<WorkerConfig>,
     #[serde(default)]
     pub route: Vec<RouteConfig>,
+    #[serde(default)]
+    pub supervisor: SupervisorConfig,
+    #[serde(default)]
+    pub group: Vec<GroupConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SupervisorConfig {
+    #[serde(default = "default_ttl_s")]
+    pub default_ttl_s: u64,
+    #[serde(default = "default_health_timeout_s")]
+    pub health_timeout_s: u64,
+}
+
+impl Default for SupervisorConfig {
+    fn default() -> Self {
+        Self {
+            default_ttl_s: default_ttl_s(),
+            health_timeout_s: default_health_timeout_s(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GroupConfig {
+    pub id: String,
+    #[serde(default)]
+    pub exclusive: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -205,10 +233,36 @@ pub struct WorkerConfig {
     pub primary_slots: Option<Vec<u32>>,
     pub ephemeral_slots: Option<Vec<u32>>,
     pub models: Option<Vec<String>>,
+    pub aliases: Option<Vec<String>>,
     pub device_class: Option<DeviceClass>,
     pub xclbin_owner: Option<String>,
     pub slot_save_path: Option<String>,
     pub unload_path: Option<String>,
+    pub target_model: Option<String>,
+    pub draft_model: Option<String>,
+    pub target_device: Option<DeviceClass>,
+    pub draft_device: Option<DeviceClass>,
+    pub k_min: Option<u32>,
+    pub k_max: Option<u32>,
+    pub enable_prompt_lookup: Option<bool>,
+    pub npu_priority: Option<NpuPriority>,
+    pub engine: Option<SpecEngineKind>,
+    pub llama_lib_dir: Option<String>,
+    pub ggml_backend_dir: Option<String>,
+    pub xdna_backend: Option<String>,
+    pub n_ctx: Option<u32>,
+    pub n_gpu_layers: Option<i32>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    pub health_path: Option<String>,
+    pub ttl_s: Option<u64>,
+    pub group: Option<String>,
+    #[serde(default)]
+    pub resident: bool,
+    #[serde(default = "default_true")]
+    pub loadable: bool,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -218,6 +272,14 @@ pub enum WorkerKind {
     FlmSystemoneHttp,
     SystemoneHttp,
     LocalSpecFfi,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecEngineKind {
+    #[default]
+    Llama,
+    Mock,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -319,16 +381,46 @@ impl Config {
     }
 
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        let mut config: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: PathBuf::from("<toml>"),
             source,
         })?;
+        config.expand_home();
         config.validate()?;
         Ok(config)
     }
 
+    fn expand_home(&mut self) {
+        expand_opt(&mut self.server.listen_uds);
+        if let Some(spill) = self.spill.as_mut() {
+            spill.dir = expand_home_str(&spill.dir);
+        }
+        if let Some(arbiter) = self.npu_arbiter.as_mut() {
+            expand_opt(&mut arbiter.device_path);
+            expand_opt(&mut arbiter.power_supply_glob);
+        }
+        if let Some(guard) = self.memory_guard.as_mut() {
+            expand_opt(&mut guard.nvme_spill_fallback_dir);
+        }
+        for worker in &mut self.worker {
+            worker.expand_home();
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut ids = HashSet::new();
+        let mut groups = HashSet::new();
+        for group in &self.group {
+            if group.id.is_empty() {
+                return Err(ConfigError::Invalid("group id is empty".to_string()));
+            }
+            if !groups.insert(group.id.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "duplicate group id {}",
+                    group.id
+                )));
+            }
+        }
         for worker in &self.worker {
             if !ids.insert(worker.id.as_str()) {
                 return Err(ConfigError::Invalid(format!(
@@ -342,6 +434,37 @@ impl Config {
                     worker.id
                 )));
             }
+            if worker.kind == WorkerKind::LocalSpecFfi {
+                worker.validate_spec()?;
+            }
+            if let Some(group) = worker.group.as_deref()
+                && !self.group.is_empty()
+                && !groups.contains(group)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "worker {} names unknown group {group}",
+                    worker.id
+                )));
+            }
+            if !worker.command.is_empty() && worker.command[0].is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "worker {} command is empty",
+                    worker.id
+                )));
+            }
+        }
+        let mut model_owner = HashMap::new();
+        for worker in &self.worker {
+            for name in worker.model_names() {
+                if let Some(other) = model_owner.insert(name.to_string(), worker.id.as_str()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "model {name} is listed on both {other} and {}",
+                        worker.id
+                    )));
+                }
+            }
+        }
+        for worker in &self.worker {
             if let Some(total) = worker.slots_total {
                 for slot in worker
                     .primary_slots
@@ -463,6 +586,40 @@ impl Config {
             .map(|cfg| cfg.enabled)
             .unwrap_or(false)
     }
+
+    pub fn has_model_catalog(&self) -> bool {
+        self.worker
+            .iter()
+            .any(|worker| worker.model_names().next().is_some())
+    }
+
+    pub fn worker_for_model(&self, model: &str) -> Option<&WorkerConfig> {
+        self.worker.iter().find(|worker| worker.owns_model(model))
+    }
+
+    pub fn catalog_models(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for worker in &self.worker {
+            for name in worker.model_names() {
+                names.push(name.to_string());
+            }
+        }
+        names
+    }
+
+    pub fn group_exclusive(&self, id: &str) -> bool {
+        self.group
+            .iter()
+            .find(|group| group.id == id)
+            .map(|group| group.exclusive)
+            .unwrap_or(id == "local-llm")
+    }
+
+    pub fn workers_in_group<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a WorkerConfig> {
+        self.worker
+            .iter()
+            .filter(move |worker| worker.group.as_deref() == Some(id))
+    }
 }
 
 impl WorkerConfig {
@@ -472,8 +629,21 @@ impl WorkerConfig {
             .ok_or_else(|| ConfigError::MissingWorker(self.id.clone()))
     }
 
+    pub fn model_names(&self) -> impl Iterator<Item = &str> {
+        self.models
+            .iter()
+            .flatten()
+            .chain(self.aliases.iter().flatten())
+            .map(String::as_str)
+    }
+
+    pub fn owns_model(&self, model: &str) -> bool {
+        self.model_names().any(|name| name == model)
+    }
+
     pub fn device_header(&self) -> &'static str {
-        self.device_class
+        self.target_device
+            .or(self.device_class)
             .unwrap_or(match self.kind {
                 WorkerKind::FlmSystemoneHttp => DeviceClass::XDNA0,
                 WorkerKind::LlamaServerHttp => DeviceClass::ROCm0,
@@ -492,8 +662,58 @@ impl WorkerConfig {
 
     pub fn needs_npu(&self) -> bool {
         self.device_class == Some(DeviceClass::XDNA0)
+            || self.draft_device == Some(DeviceClass::XDNA0)
             || self.kind == WorkerKind::FlmSystemoneHttp
             || self.xclbin_owner.is_some()
+    }
+
+    pub fn spec_engine(&self) -> SpecEngineKind {
+        self.engine.unwrap_or_default()
+    }
+
+    pub fn spec_k_min(&self) -> u32 {
+        self.k_min.unwrap_or(1).clamp(1, 16)
+    }
+
+    pub fn spec_k_max(&self) -> u32 {
+        self.k_max.unwrap_or(12).clamp(self.spec_k_min(), 16)
+    }
+
+    pub fn prompt_lookup(&self) -> bool {
+        self.enable_prompt_lookup.unwrap_or(true)
+    }
+
+    pub fn lease_priority(&self) -> NpuPriority {
+        self.npu_priority.unwrap_or(NpuPriority::Interactive)
+    }
+
+    fn validate_spec(&self) -> Result<(), ConfigError> {
+        let k_min = self.k_min.unwrap_or(1);
+        let k_max = self.k_max.unwrap_or(12);
+        if !(1..=16).contains(&k_min) || !(1..=16).contains(&k_max) || k_min > k_max {
+            return Err(ConfigError::Invalid(format!(
+                "worker {} needs k_min and k_max in [1, 16] with k_min <= k_max",
+                self.id
+            )));
+        }
+        if self.spec_engine() == SpecEngineKind::Mock {
+            return Ok(());
+        }
+        if self
+            .target_model
+            .as_deref()
+            .is_none_or(|path| path.is_empty())
+            || self
+                .draft_model
+                .as_deref()
+                .is_none_or(|path| path.is_empty())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "worker {} needs target_model and draft_model",
+                self.id
+            )));
+        }
+        Ok(())
     }
 
     pub fn owner(&self) -> &str {
@@ -504,6 +724,73 @@ impl WorkerConfig {
         self.slot_save_path
             .as_deref()
             .or_else(|| spill.map(|cfg| cfg.dir.as_str()))
+    }
+
+    pub fn health_path(&self) -> &str {
+        self.health_path.as_deref().unwrap_or("/health")
+    }
+
+    pub fn is_loadable(&self) -> bool {
+        self.loadable
+    }
+
+    pub fn is_resident(&self) -> bool {
+        self.resident
+    }
+
+    pub fn idle_ttl_s(&self, default_ttl_s: u64) -> Option<u64> {
+        if self.resident {
+            return None;
+        }
+        match self.ttl_s {
+            Some(0) => None,
+            Some(ttl) => Some(ttl),
+            None => Some(default_ttl_s),
+        }
+    }
+
+    pub fn supervised(&self) -> bool {
+        self.kind == WorkerKind::LocalSpecFfi || !self.command.is_empty()
+    }
+
+    fn expand_home(&mut self) {
+        expand_opt(&mut self.endpoint);
+        expand_opt(&mut self.slot_save_path);
+        expand_opt(&mut self.unload_path);
+        expand_opt(&mut self.target_model);
+        expand_opt(&mut self.draft_model);
+        expand_opt(&mut self.llama_lib_dir);
+        expand_opt(&mut self.ggml_backend_dir);
+        expand_opt(&mut self.xdna_backend);
+        expand_opt(&mut self.health_path);
+        for arg in &mut self.command {
+            *arg = expand_home_str(arg);
+        }
+        for value in self.env.values_mut() {
+            *value = expand_home_str(value);
+        }
+        if let Some(models) = self.models.as_mut() {
+            for name in models {
+                *name = expand_home_str(name);
+            }
+        }
+        if let Some(aliases) = self.aliases.as_mut() {
+            for name in aliases {
+                *name = expand_home_str(name);
+            }
+        }
+    }
+}
+
+/// Expand `$HOME` and `${HOME}` using the process environment.
+pub fn expand_home_str(text: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    text.replace("${HOME}", &home).replace("$HOME", &home)
+}
+
+fn expand_opt(value: &mut Option<String>) {
+    if let Some(text) = value.as_mut() {
+        *text = expand_home_str(text);
     }
 }
 
@@ -604,6 +891,14 @@ fn default_emergency_gib() -> u64 {
     10
 }
 
+fn default_ttl_s() -> u64 {
+    1800
+}
+
+fn default_health_timeout_s() -> u64 {
+    180
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,7 +991,14 @@ mod tests {
             [[worker]]
             id = "hybrid-spec"
             kind = "local_spec_ffi"
+            engine = "mock"
             xclbin_owner = "ggml-xdna"
+            target_device = "ROCm0"
+            draft_device = "XDNA0"
+            k_min = 1
+            k_max = 12
+            enable_prompt_lookup = true
+            npu_priority = "interactive"
 
             [[route]]
             name = "systemone-gateway"
@@ -726,6 +1028,118 @@ mod tests {
             cfg.route[1].match_header.as_ref().unwrap()["X-Loom-Lane"],
             "eco"
         );
+        let spec = cfg.worker("hybrid-spec").unwrap();
+        assert_eq!(spec.spec_engine(), SpecEngineKind::Mock);
+        assert_eq!(spec.spec_k_max(), 12);
+        assert!(spec.needs_npu());
+        assert_eq!(spec.device_header(), "ROCm0");
+    }
+
+    #[test]
+    fn parses_hybrid_spec_models() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+
+            [[worker]]
+            id = "hybrid-spec"
+            kind = "local_spec_ffi"
+            target_model = "/models/qwen3-70b-q4.gguf"
+            target_device = "ROCm0"
+            draft_model = "/models/qwen3-4b-q4.gguf"
+            draft_device = "XDNA0"
+            xclbin_owner = "ggml-xdna"
+            npu_priority = "interactive"
+            k_min = 1
+            k_max = 12
+            enable_prompt_lookup = true
+            llama_lib_dir = "/opt/llama/lib"
+            xdna_backend = "/opt/xdna/libggml-xdna.so"
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap();
+        let spec = cfg.worker("hybrid-spec").unwrap();
+        assert_eq!(
+            spec.target_model.as_deref(),
+            Some("/models/qwen3-70b-q4.gguf")
+        );
+        assert_eq!(spec.draft_device, Some(DeviceClass::XDNA0));
+        assert_eq!(spec.lease_priority(), NpuPriority::Interactive);
+        assert!(spec.prompt_lookup());
+    }
+
+    #[test]
+    fn llama_spec_without_models_fails() {
+        let err = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+
+            [[worker]]
+            id = "hybrid-spec"
+            kind = "local_spec_ffi"
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("target_model"));
+    }
+
+    #[test]
+    fn worker_aliases_select_the_owner() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+            models = ["gemma-4-31b-heretic"]
+            aliases = ["gemma", "general"]
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.has_model_catalog());
+        assert_eq!(
+            cfg.worker_for_model("gemma")
+                .map(|worker| worker.id.as_str()),
+            Some("gpu-primary")
+        );
+        assert_eq!(
+            cfg.catalog_models(),
+            vec![
+                "gemma-4-31b-heretic".to_string(),
+                "gemma".to_string(),
+                "general".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -754,5 +1168,104 @@ mod tests {
     fn parse_byte_size_units() {
         assert_eq!(parse_byte_size("16 GiB").unwrap(), 16 << 30);
         assert_eq!(parse_byte_size("512").unwrap(), 512);
+    }
+
+    #[test]
+    fn expands_home_and_parses_supervisor_fields() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let cfg = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [supervisor]
+            default_ttl_s = 1800
+            health_timeout_s = 30
+
+            [[group]]
+            id = "local-llm"
+            exclusive = true
+
+            [[group]]
+            id = "resident"
+            exclusive = false
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+            group = "local-llm"
+            ttl_s = 1800
+            command = ["$HOME/bin/llama-server", "-m", "${HOME}/models/gemma.gguf"]
+            env = { LD_LIBRARY_PATH = "$HOME/lib" }
+            models = ["gemma"]
+
+            [[worker]]
+            id = "gpu-qwen"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8085"
+            group = "local-llm"
+            loadable = false
+            models = ["qwen"]
+
+            [[worker]]
+            id = "gpu-embed-8b"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8082"
+            group = "resident"
+            resident = true
+            models = ["embed"]
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap();
+        let gemma = cfg.worker("gpu-primary").unwrap();
+        assert_eq!(gemma.command[0], format!("{home}/bin/llama-server"));
+        assert_eq!(gemma.command[2], format!("{home}/models/gemma.gguf"));
+        let lib_path = format!("{home}/lib");
+        assert_eq!(
+            gemma.env.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some(lib_path.as_str())
+        );
+        assert_eq!(gemma.idle_ttl_s(cfg.supervisor.default_ttl_s), Some(1800));
+        assert!(cfg.group_exclusive("local-llm"));
+        assert!(!cfg.group_exclusive("resident"));
+        let qwen = cfg.worker("gpu-qwen").unwrap();
+        assert!(!qwen.is_loadable());
+        let embed = cfg.worker("gpu-embed-8b").unwrap();
+        assert!(embed.is_resident());
+        assert_eq!(embed.idle_ttl_s(1800), None);
+        assert_eq!(cfg.supervisor.health_timeout_s, 30);
+    }
+
+    #[test]
+    fn unknown_group_fails_validate() {
+        let err = Config::from_toml_str(
+            r#"
+            [server]
+            listen_tcp = "127.0.0.1:8080"
+
+            [[group]]
+            id = "local-llm"
+            exclusive = true
+
+            [[worker]]
+            id = "gpu-primary"
+            kind = "llama_server_http"
+            endpoint = "http://127.0.0.1:8081"
+            group = "missing"
+
+            [[route]]
+            name = "primary-coding"
+            default = true
+            target_worker = "gpu-primary"
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown group"));
     }
 }

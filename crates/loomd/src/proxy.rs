@@ -1,5 +1,6 @@
 use crate::anthropic::{openai_sse_to_anthropic, request_to_openai, response_to_anthropic};
 use crate::memguard::MemGuard;
+use crate::supervisor::{InflightGuard, Supervisor, SupervisorError};
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -11,35 +12,53 @@ use loom_backend::{
 };
 use loom_core::{
     ClassifyPolicy, Config, NpuPriority, RouteDecision, RouteFacts, RouteProtocol, SlotClass,
-    WorkerConfig, match_route,
+    WorkerConfig, WorkerKind, match_route,
 };
 use loom_metrics::Metrics;
 use loom_radix::{AssignRequest, SlotPlan, SlotScheduler, SpillSettings, estimate_tokens};
+use loom_spec::SpecWorker;
 use loom_wire::{SlabPool, SseScanner, plan_splice, scan_request};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
 use tracing::warn;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
+
+struct SpecReply<'a> {
+    protocol: RouteProtocol,
+    anthropic_stream: bool,
+    model: &'a str,
+    fallback: &'a str,
+    lease: Option<OwnedLease>,
+    inflight: InflightGuard,
+}
 
 pub struct Proxy {
     pub client: HttpClient,
     pub slabs: Arc<SlabPool>,
     pub metrics: Arc<Metrics>,
     pub schedulers: Arc<Mutex<HashMap<String, SlotScheduler>>>,
-    pub config: Config,
+    pub config: Arc<RwLock<Config>>,
     pub policy: ClassifyPolicy,
     pub arbiter: Option<Arc<NpuLeaseManager>>,
     pub memguard: Option<Arc<MemGuard>>,
+    pub spec_workers: Arc<HashMap<String, Arc<SpecWorker>>>,
+    pub supervisor: Arc<Supervisor>,
 }
 
 impl Proxy {
+    fn config(&self) -> Config {
+        self.config.read().expect("config").clone()
+    }
+
     pub async fn dispatch(&self, req: Request<Incoming>) -> Response<ResponseBody> {
+        let config = self.config();
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let path_and_query = req
@@ -99,9 +118,30 @@ impl Proxy {
             max_tokens: scan.as_ref().and_then(|scan| scan.max_tokens),
             est_tokens,
         };
-        let Some(mut decision) = match_route(&self.config, &facts) else {
+        let Some(mut decision) = match_route(&config, &facts) else {
             return text_response(StatusCode::BAD_GATEWAY, "no matching route");
         };
+
+        if config.has_model_catalog()
+            && let Some(model) = model.filter(|name| !name.is_empty())
+        {
+            let lane_route = config
+                .route
+                .iter()
+                .find(|route| route.name == decision.route_name)
+                .is_some_and(|route| route.match_header.is_some());
+            if decision.protocol == RouteProtocol::Systemone || !lane_route {
+                match config.worker_for_model(model) {
+                    Some(owner) => decision.target_worker = owner.id.clone(),
+                    None => {
+                        return text_response(
+                            StatusCode::NOT_FOUND,
+                            format!("unknown model {model}"),
+                        );
+                    }
+                }
+            }
+        }
 
         if decision.systemone_classify
             && let Some(switched) = self.classify_with_systemone(&body).await
@@ -111,7 +151,7 @@ impl Proxy {
 
         let mut fallback_reason = "none";
         let mut worker_id = decision.target_worker.clone();
-        let worker = match self.config.worker(&worker_id) {
+        let worker = match config.worker(&worker_id) {
             Ok(worker) => worker.clone(),
             Err(err) => return text_response(StatusCode::BAD_GATEWAY, err.to_string()),
         };
@@ -122,11 +162,11 @@ impl Proxy {
             && arbiter.enabled()
         {
             let priority = if decision.respect_priority_header {
-                header_str(&headers, &self.config.headers.priority)
+                header_str(&headers, &config.headers.priority)
                     .map(NpuPriority::parse_header)
-                    .unwrap_or(NpuPriority::Interactive)
+                    .unwrap_or_else(|| worker.lease_priority())
             } else {
-                NpuPriority::Interactive
+                worker.lease_priority()
             };
             let lease_req = LeaseRequest {
                 owner: worker.owner().to_string(),
@@ -177,9 +217,28 @@ impl Proxy {
             }
         }
 
-        let worker = match self.config.worker(&worker_id) {
+        let worker = match config.worker(&worker_id) {
             Ok(worker) => worker.clone(),
             Err(err) => return text_response(StatusCode::BAD_GATEWAY, err.to_string()),
+        };
+
+        if matches!(
+            worker.kind,
+            WorkerKind::SystemoneHttp | WorkerKind::FlmSystemoneHttp
+        ) && decision.protocol != RouteProtocol::Systemone
+        {
+            return text_response(
+                StatusCode::NOT_IMPLEMENTED,
+                format!(
+                    "{} is a decision model; use POST /v1/systemone",
+                    model.unwrap_or(worker.id.as_str())
+                ),
+            );
+        }
+
+        let inflight = match self.supervisor.ensure_ready(&worker.id, model).await {
+            Ok(guard) => guard,
+            Err(err) => return supervisor_error(err),
         };
 
         let mut upstream_body = body.clone();
@@ -230,6 +289,23 @@ impl Proxy {
         }
         self.metrics.record_ingress(start);
 
+        if worker.kind == WorkerKind::LocalSpecFfi {
+            return self
+                .serve_spec(
+                    &worker,
+                    &upstream_body,
+                    SpecReply {
+                        protocol: decision.protocol,
+                        anthropic_stream,
+                        model: &model_name,
+                        fallback: fallback_reason,
+                        lease,
+                        inflight,
+                    },
+                )
+                .await;
+        }
+
         match forward(
             &self.client,
             &worker,
@@ -258,6 +334,7 @@ impl Proxy {
                         worker.device_header(),
                         fallback_reason,
                         lease,
+                        inflight,
                     )
                 }
             }
@@ -266,7 +343,8 @@ impl Proxy {
     }
 
     async fn classify_with_systemone(&self, body: &Bytes) -> Option<String> {
-        let worker = self.config.systemone_worker().ok()?;
+        let config = self.config();
+        let worker = config.systemone_worker().ok()?;
         let snippet = String::from_utf8_lossy(&body[..body.len().min(512)]);
         let payload = serde_json::json!({
             "state": snippet,
@@ -284,7 +362,7 @@ impl Proxy {
                 .ok()?;
         let text = String::from_utf8_lossy(&response);
         if text.contains("trivial_subagent") {
-            self.config
+            self.config()
                 .route
                 .iter()
                 .find(|route| route.systemone_classify.unwrap_or(false))
@@ -302,12 +380,13 @@ impl Proxy {
         body: &Bytes,
         scan: &loom_wire::Scan,
     ) -> Result<u32, String> {
-        let session = header_str(headers, &self.config.headers.session).map(str::to_string);
-        let lane = header_str(headers, &self.config.headers.lane).map(str::to_string);
-        let spill = self.config.spill.as_ref().map(|cfg| SpillSettings {
+        let config = self.config();
+        let session = header_str(headers, &config.headers.session).map(str::to_string);
+        let lane = header_str(headers, &config.headers.lane).map(str::to_string);
+        let spill = config.spill.as_ref().map(|cfg| SpillSettings {
             min_tokens_to_spill: cfg.min_tokens_to_spill,
         });
-        if let Some(dir) = worker.save_path(self.config.spill.as_ref()) {
+        if let Some(dir) = worker.save_path(config.spill.as_ref()) {
             let _ = std::fs::create_dir_all(dir);
         }
         for _ in 0..6 {
@@ -366,6 +445,90 @@ impl Proxy {
         Err("slot plan did not settle".to_string())
     }
 
+    async fn serve_spec(
+        &self,
+        worker: &WorkerConfig,
+        body: &Bytes,
+        reply: SpecReply<'_>,
+    ) -> Response<ResponseBody> {
+        let SpecReply {
+            protocol,
+            anthropic_stream,
+            model,
+            fallback,
+            lease,
+            inflight,
+        } = reply;
+        let Some(spec) = self.spec_workers.get(&worker.id).cloned() else {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                format!("no local_spec_ffi worker {}", worker.id),
+            );
+        };
+        let stream = if protocol == RouteProtocol::Anthropic {
+            anthropic_stream
+        } else {
+            scan_request(body)
+                .ok()
+                .and_then(|scan| scan.stream)
+                .unwrap_or(false)
+        };
+        if stream {
+            let (tx, rx) = mpsc::channel::<Bytes>(16);
+            let body = body.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = spec.stream_sse(&body, |chunk| {
+                    let _ = tx.blocking_send(Bytes::from(chunk));
+                });
+                if let Err(err) = result {
+                    let _ = tx.blocking_send(Bytes::from(format!(
+                        "data: {{\"error\":\"{}\"}}\n\n",
+                        err.to_string().replace('"', "'")
+                    )));
+                }
+            });
+            let mut response = Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                .body(
+                    SpecStreamBody {
+                        rx,
+                        _lease: lease,
+                        _inflight: inflight,
+                    }
+                    .boxed(),
+                )
+                .expect("spec stream");
+            stamp_loom_headers(response.headers_mut(), worker.device_header(), fallback);
+            if protocol == RouteProtocol::Anthropic {
+                let collected = collect_spec_stream(response.into_body()).await;
+                let translated = crate::anthropic::openai_sse_to_anthropic(&collected, model);
+                let mut rebuilt = bytes_response(StatusCode::OK, "text/event-stream", translated);
+                stamp_loom_headers(rebuilt.headers_mut(), worker.device_header(), fallback);
+                return rebuilt;
+            }
+            response
+        } else {
+            let _lease = lease;
+            let _inflight = inflight;
+            let body = body.clone();
+            match tokio::task::spawn_blocking(move || spec.complete_json(&body)).await {
+                Ok(Ok(json)) => {
+                    let payload = if protocol == RouteProtocol::Anthropic {
+                        crate::anthropic::response_to_anthropic(&json, model)
+                    } else {
+                        Bytes::from(json)
+                    };
+                    let mut response = bytes_response(StatusCode::OK, "application/json", payload);
+                    stamp_loom_headers(response.headers_mut(), worker.device_header(), fallback);
+                    response
+                }
+                Ok(Err(err)) => text_response(StatusCode::BAD_GATEWAY, err.to_string()),
+                Err(err) => text_response(StatusCode::BAD_GATEWAY, err.to_string()),
+            }
+        }
+    }
+
     fn wrap_upstream(
         &self,
         upstream: Response<Incoming>,
@@ -373,6 +536,7 @@ impl Proxy {
         device: &str,
         fallback: &str,
         lease: Option<OwnedLease>,
+        inflight: InflightGuard,
     ) -> Response<ResponseBody> {
         let (mut parts, body) = upstream.into_parts();
         if stamp_device {
@@ -383,6 +547,7 @@ impl Proxy {
             scanner: SseScanner::with_capacity(8192),
             metrics: Arc::clone(&self.metrics),
             _lease: lease,
+            _inflight: inflight,
         };
         Response::from_parts(parts, observe.boxed())
     }
@@ -427,6 +592,7 @@ struct SseObserveBody {
     scanner: SseScanner,
     metrics: Arc<Metrics>,
     _lease: Option<OwnedLease>,
+    _inflight: InflightGuard,
 }
 
 impl hyper::body::Body for SseObserveBody {
@@ -544,4 +710,44 @@ fn bytes_response_from(parts: http::response::Parts, body: Bytes) -> Response<Re
 
 fn backend_error(err: BackendError) -> Response<ResponseBody> {
     text_response(StatusCode::BAD_GATEWAY, err.to_string())
+}
+
+fn supervisor_error(err: SupervisorError) -> Response<ResponseBody> {
+    let status = match err {
+        SupervisorError::NotLoadable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        SupervisorError::UnknownWorker(_) => StatusCode::NOT_FOUND,
+        SupervisorError::Start(_) | SupervisorError::HealthTimeout { .. } => {
+            StatusCode::BAD_GATEWAY
+        }
+    };
+    text_response(status, err.to_string())
+}
+
+struct SpecStreamBody {
+    rx: mpsc::Receiver<Bytes>,
+    _lease: Option<OwnedLease>,
+    _inflight: InflightGuard,
+}
+
+impl hyper::body::Body for SpecStreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+async fn collect_spec_stream(body: ResponseBody) -> Bytes {
+    body.collect()
+        .await
+        .map(|buf| buf.to_bytes())
+        .unwrap_or_default()
 }

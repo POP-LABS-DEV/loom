@@ -1,5 +1,6 @@
 use crate::memguard::{MemGuard, evict_lru, spill_listing};
 use crate::proxy::{Proxy, ResponseBody, bytes_response, text_response};
+use crate::supervisor::Supervisor;
 use anyhow::Context;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
@@ -9,10 +10,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use loom_arbiter::{LeaseRequest, NpuLeaseManager};
-use loom_backend::client;
-use loom_core::{Config, NpuPriority};
+use loom_backend::{client, post_path};
+use loom_core::{Config, NpuPriority, WorkerKind};
 use loom_metrics::Metrics;
 use loom_radix::SlotScheduler;
+use loom_spec::SpecWorker;
 use loom_wire::SlabPool;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -20,22 +22,32 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::RwLock;
 use std::time::Duration;
 use tokio::net::{TcpListener, UnixListener};
 use tracing::{error, info, warn};
 
 pub struct Daemon {
-    config: Config,
+    config: Arc<RwLock<Config>>,
+    config_path: Option<PathBuf>,
     proxy: Proxy,
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
-    let daemon = Arc::new(Daemon::new(config)?);
+    serve_from_path(config, None).await
+}
+
+pub async fn serve_from_path(config: Config, config_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let daemon = Arc::new(Daemon::with_path(config, config_path)?);
     daemon.run().await
 }
 
 impl Daemon {
     pub fn new(config: Config) -> anyhow::Result<Self> {
+        Self::with_path(config, None)
+    }
+
+    pub fn with_path(config: Config, config_path: Option<PathBuf>) -> anyhow::Result<Self> {
         config.validate()?;
         let slabs = Arc::new(SlabPool::new(
             config.server.slab_pool_mb,
@@ -56,14 +68,52 @@ impl Daemon {
             }
         }
         let schedulers = Arc::new(Mutex::new(schedulers));
+        let mut spec_workers = HashMap::new();
+        for worker in &config.worker {
+            if worker.kind == WorkerKind::LocalSpecFfi {
+                spec_workers.insert(worker.id.clone(), Arc::new(SpecWorker::new(worker.clone())));
+            }
+        }
+        let spec_workers = Arc::new(spec_workers);
         let metrics = Arc::new(Metrics::new());
         let http = client();
+        let supervisor = Arc::new(Supervisor::new(
+            config.clone(),
+            http.clone(),
+            Arc::clone(&spec_workers),
+        ));
+        supervisor.spawn_ttl_task();
         let arbiter = config
             .npu_arbiter
             .clone()
             .filter(|cfg| cfg.enabled)
             .map(NpuLeaseManager::new);
         if let Some(arbiter) = arbiter.as_ref() {
+            let specs = Arc::clone(&spec_workers);
+            let hook_config = config.clone();
+            let hook_http = http.clone();
+            arbiter.set_release_hook(Arc::new(move |owner| {
+                let specs = Arc::clone(&specs);
+                let hook_config = hook_config.clone();
+                let hook_http = hook_http.clone();
+                Box::pin(async move {
+                    for worker in &hook_config.worker {
+                        if worker.owner() != owner {
+                            continue;
+                        }
+                        if worker.kind == WorkerKind::LocalSpecFfi {
+                            if let Some(spec) = specs.get(&worker.id) {
+                                spec.unload();
+                            }
+                        } else if let Some(path) = worker.unload_path.as_deref() {
+                            post_path(&hook_http, worker, path, Bytes::from_static(b"{}"))
+                                .await
+                                .map_err(|err| err.to_string())?;
+                        }
+                    }
+                    Ok(())
+                })
+            }));
             arbiter.spawn_idle_task();
         }
         let memguard = MemGuard::new(
@@ -72,6 +122,8 @@ impl Daemon {
             Arc::clone(&metrics),
             http.clone(),
             Arc::clone(&schedulers),
+            Arc::clone(&spec_workers),
+            Arc::clone(&supervisor),
         );
         if let Some(guard) = memguard.as_ref() {
             guard.spawn();
@@ -80,39 +132,62 @@ impl Daemon {
             let _ = std::fs::create_dir_all(&spill.dir);
             spawn_spill_janitor(spill.dir.clone(), spill.max_bytes().unwrap_or(u64::MAX));
         }
+        let policy = config.classify_policy();
+        let config = Arc::new(RwLock::new(config));
         Ok(Self {
             proxy: Proxy {
                 client: http,
                 slabs,
                 metrics,
                 schedulers,
-                policy: config.classify_policy(),
+                policy,
                 arbiter,
                 memguard,
-                config: config.clone(),
+                spec_workers,
+                supervisor,
+                config: Arc::clone(&config),
             },
             config,
+            config_path,
         })
     }
 
+    fn config(&self) -> Config {
+        self.config.read().expect("config").clone()
+    }
+
+    pub fn reload_from_path(&self) -> anyhow::Result<()> {
+        let Some(path) = self.config_path.as_ref() else {
+            anyhow::bail!("no config path");
+        };
+        let next = Config::load(path)?;
+        self.apply_config(next);
+        Ok(())
+    }
+
+    fn apply_config(&self, next: Config) {
+        self.proxy.supervisor.replace_config(next.clone());
+        *self.config.write().expect("config") = next.clone();
+        *self.proxy.config.write().expect("config") = next;
+    }
+
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
-        let tcp_addr: SocketAddr = self
-            .config
+        let config = self.config();
+        let tcp_addr: SocketAddr = config
             .server
             .listen_tcp
             .parse()
-            .with_context(|| format!("listen_tcp {}", self.config.server.listen_tcp))?;
+            .with_context(|| format!("listen_tcp {}", config.server.listen_tcp))?;
         let tcp = TcpListener::bind(tcp_addr)
             .await
             .with_context(|| format!("bind {tcp_addr}"))?;
         info!(%tcp_addr, "loomd listening");
 
-        let metrics_addr: SocketAddr = self
-            .config
+        let metrics_addr: SocketAddr = config
             .server
             .metrics_addr
             .parse()
-            .with_context(|| format!("metrics_addr {}", self.config.server.metrics_addr))?;
+            .with_context(|| format!("metrics_addr {}", config.server.metrics_addr))?;
         let metrics_listener = TcpListener::bind(metrics_addr)
             .await
             .with_context(|| format!("bind metrics {metrics_addr}"))?;
@@ -120,33 +195,47 @@ impl Daemon {
         let uds = self.bind_uds().await;
 
         let tcp_daemon = Arc::clone(&self);
-        let tcp_task = tokio::spawn(async move { tcp_daemon.accept_tcp(tcp).await });
+        let mut tcp_task = tokio::spawn(async move { tcp_daemon.accept_tcp(tcp).await });
         let metrics_daemon = Arc::clone(&self);
-        let metrics_task =
+        let mut metrics_task =
             tokio::spawn(async move { metrics_daemon.accept_metrics(metrics_listener).await });
         let uds_task = uds.map(|listener| {
             let uds_daemon = Arc::clone(&self);
             tokio::spawn(async move { uds_daemon.accept_uds(listener).await })
         });
 
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("shutting down");
-            }
-            result = tcp_task => {
-                result??;
-            }
-            result = metrics_task => {
-                result??;
+        #[cfg(unix)]
+        let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("shutting down");
+                    break;
+                }
+                _ = hangup.recv(), if cfg!(unix) => {
+                    match self.reload_from_path() {
+                        Ok(()) => info!("reloaded config"),
+                        Err(err) => warn!(%err, "config reload failed; keeping previous config"),
+                    }
+                }
+                result = &mut tcp_task => {
+                    result??;
+                    break;
+                }
+                result = &mut metrics_task => {
+                    result??;
+                    break;
+                }
             }
         }
+        self.proxy.supervisor.unload_all().await;
         drop(uds_task);
         Ok(())
     }
 
     async fn bind_uds(&self) -> Option<UnixListener> {
         let configured = self
-            .config
+            .config()
             .server
             .listen_uds
             .clone()
@@ -267,6 +356,22 @@ impl Daemon {
         if path == "/v1/npu/lease" {
             return self.admin_lease(req).await;
         }
+        if path == "/v1/models" || path.starts_with("/v1/models/") {
+            return self.list_models(&path);
+        }
+        if path == "/running" {
+            return self.running_models();
+        }
+        if path == "/unload" || path == "/api/models/unload" {
+            self.proxy.supervisor.unload_all().await;
+            return text_response(StatusCode::OK, "unloaded");
+        }
+        if let Some(model) = path.strip_prefix("/api/models/unload/") {
+            return match self.proxy.supervisor.unload_model(model).await {
+                Ok(()) => text_response(StatusCode::OK, format!("unloaded {model}")),
+                Err(err) => text_response(StatusCode::NOT_FOUND, err.to_string()),
+            };
+        }
         if path == "/v1/admin/memory-budget" {
             let body = match req.into_body().collect().await {
                 Ok(buf) => buf.to_bytes(),
@@ -280,6 +385,79 @@ impl Daemon {
         }
 
         self.proxy.dispatch(req).await
+    }
+
+    fn list_models(&self, path: &str) -> Response<ResponseBody> {
+        let config = self.config();
+        let names = config.catalog_models();
+        if let Some(wanted) = path.strip_prefix("/v1/models/") {
+            if names.iter().any(|name| name == wanted) {
+                let loaded = config
+                    .worker_for_model(wanted)
+                    .is_some_and(|worker| self.proxy.supervisor.is_loaded(&worker.id));
+                let body = serde_json::json!({
+                    "id": wanted,
+                    "object": "model",
+                    "owned_by": "loom",
+                    "loaded": loaded,
+                    "status": { "value": if loaded { "loaded" } else { "unloaded" } },
+                });
+                return bytes_response(
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from(body.to_string()),
+                );
+            }
+            return text_response(StatusCode::NOT_FOUND, format!("unknown model {wanted}"));
+        }
+        let data: Vec<_> = names
+            .into_iter()
+            .map(|id| {
+                let loaded = config
+                    .worker_for_model(&id)
+                    .is_some_and(|worker| self.proxy.supervisor.is_loaded(&worker.id));
+                serde_json::json!({
+                    "id": id,
+                    "object": "model",
+                    "owned_by": "loom",
+                    "loaded": loaded,
+                    "status": { "value": if loaded { "loaded" } else { "unloaded" } },
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "object": "list",
+            "data": data,
+        });
+        bytes_response(
+            StatusCode::OK,
+            "application/json",
+            Bytes::from(body.to_string()),
+        )
+    }
+
+    fn running_models(&self) -> Response<ResponseBody> {
+        let running: Vec<_> = self
+            .proxy
+            .supervisor
+            .snapshot()
+            .into_iter()
+            .map(|item| {
+                serde_json::json!({
+                    "model": item.model,
+                    "worker": item.worker_id,
+                    "state": item.state.as_str(),
+                    "proxy": item.proxy,
+                    "ttl": item.ttl_s,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({ "running": running });
+        bytes_response(
+            StatusCode::OK,
+            "application/json",
+            Bytes::from(body.to_string()),
+        )
     }
 
     fn admin_slots(&self) -> Response<ResponseBody> {
@@ -303,7 +481,8 @@ impl Daemon {
     }
 
     fn admin_spill(&self) -> Response<ResponseBody> {
-        let Some(spill) = self.config.spill.as_ref() else {
+        let config = self.config();
+        let Some(spill) = config.spill.as_ref() else {
             return text_response(StatusCode::OK, "spill disabled");
         };
         let listing = spill_listing(Path::new(&spill.dir));
@@ -316,7 +495,8 @@ impl Daemon {
     }
 
     fn admin_evict(&self) -> Response<ResponseBody> {
-        let Some(spill) = self.config.spill.as_ref() else {
+        let config = self.config();
+        let Some(spill) = config.spill.as_ref() else {
             return text_response(StatusCode::OK, "spill disabled");
         };
         evict_lru(Path::new(&spill.dir), 0);

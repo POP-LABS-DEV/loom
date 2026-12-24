@@ -24,6 +24,7 @@ loom-backend.workspace = true
 loom-core.workspace = true
 loom-metrics.workspace = true
 loom-radix.workspace = true
+loom-spec.workspace = true
 loom-wire.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

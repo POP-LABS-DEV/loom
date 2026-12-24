@@ -48,6 +48,25 @@ replay:
 flm:
     flm serve --decision d1-omni:2b --host 127.0.0.1 --port 52625
 
-# loomd binds 8080. Stop llama-swap first: systemctl --user stop llama-swap
+# loomd binds 8080.
 run:
     cargo run -p loomd -- --config loom.toml
+
+# M4 live greedy/spec bench. Paths come from $HOME; override with env vars.
+spec_target := env_var_or_default("LOOM_SPEC_TARGET", home / ".cache/xdna/models/qwen2.5-72b-instruct-q4_k_m-00001-of-00012.gguf")
+spec_draft := env_var_or_default("LOOM_SPEC_DRAFT", home / ".cache/xdna/models/qwen2.5-1.5b-instruct-q4_k_m.gguf")
+llama_lib_dir := home / "Engineering/llama.cpp/build/bin"
+xdna_backend := home / "Engineering/xdna/build/libggml-xdna.so"
+
+spec-bench:
+    LD_LIBRARY_PATH={{llama_lib_dir}}:{{home}}/Engineering/xdna/build \
+    cargo run -q -p loom-spec --bin loom-spec-bench --release -- \
+      --target-model {{spec_target}} \
+      --draft-model {{spec_draft}} \
+      --llama-lib-dir {{llama_lib_dir}} \
+      --xdna-backend {{xdna_backend}} \
+      --target-device ROCm0 \
+      --draft-device XDNA0 \
+      --n-ctx 2048 \
+      --max-tokens 256 \
+      --prompt "Rewrite this Rust file so parsing never panics. Every function must return Result, reject empty input and port 0, and the file must include unit tests for success and failure. Return only the updated Rust code.\n\nuse std::net::SocketAddr;\n\npub fn parse_port(text: &str) -> u16 {\n    text.parse().unwrap()\n}\n\npub fn parse_ports(text: &str) -> Vec<u16> {\n    text.split(',').map(|part| parse_port(part.trim())).collect()\n}\n\npub fn parse_bind(text: &str) -> SocketAddr {\n    text.parse().unwrap()\n}"
