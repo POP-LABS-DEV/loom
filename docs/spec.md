@@ -205,7 +205,7 @@ Local-only traffic never enters this path. The M1/M2 0-alloc SSE guarantee stays
 ### 3.10 Next-gen speculative strategies and the local AI bus
 
 * **Pluggable speculation profiles (`loom-spec`).** Each `local_spec_ffi` worker names a profile in `loom.toml`: native MTP (`draft-mtp`), EAGLE-3 (`draft-eagle3`), block-diffusion drafts (`DFlash2` / `DSpark` / `LiliCorr`), `XDNA0` draft plus suffix-automaton prompt lookup, or a ~16 MB rolling-hash `ngram-cache`. The n-gram cache can combine with a draft model, or run alone when Voxtype or `file-golem` holds the NPU lease. Profiles that need `XDNA0` still take a `loom-arbiter` lease. A profile whose backend is missing fails closed with a clear error.
-* **Full local AI bus.** `loomd` routes `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions`, and `/v1/systemone` under the same arbiter leases and memguard stages as chat.
+* **Full local AI bus.** `loomd` routes `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions`, and `/v1/systemone` under the same arbiter leases and memguard stages as chat. Audio classification is a two-step client flow: `POST /v1/audio/transcriptions` with Qwen3-ASR-0.6B, then `POST /v1/systemone` with the transcript as `state` and a `choice` or `noul` question for `d1-omni:2b`. Loom has no dedicated audio-classifier model. SenseVoice emotion and event tokens stay unused.
 * **Micro-batch coalescing.** A configurable 15–25 ms window packs bursty `/v1/embeddings` and `/v1/systemone` calls, such as `file-golem` triage or repo indexing, into dense batches.
 
 ### 3.11 Power, thermal, and fleet routing plus response caching

@@ -22,3 +22,12 @@ Chat stays on `gpu-primary`. `gpu-qwen` stays in the catalog with `loadable = fa
 M5 names the SystemOne classify cascade with catalog aliases `auto` and `auto-code`. That cascade may run a live `/v1/systemone` classify. The local tiers stay config-driven. The cloud tier stays off, and cloud tests use a mock. M5 also puts `/v1/embeddings`, `/v1/rerank`, and `/v1/audio/transcriptions` on the same arbiter and memguard path as `/v1/systemone`.
 
 `loomd` starts a SystemOne backend when a request needs it, waits until it answers, and unloads it after the idle TTL.
+
+## Audio classification
+
+Loom has no dedicated audio-classifier model. Classification of a clip is a two-step client flow:
+
+1. `POST /v1/audio/transcriptions` with Qwen3-ASR-0.6B
+2. `POST /v1/systemone` with the transcript as `state` and a `choice` or `noul` question for `d1-omni:2b`
+
+SenseVoice emotion and event tokens stay unused.
