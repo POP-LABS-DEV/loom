@@ -2,7 +2,7 @@
 
 `loom` is a zero-allocation Rust inference router and local NPU arbiter for AI coding and desktop automation on Strix Halo. It listens on `127.0.0.1:8080` and `/run/loom/loom.sock`, then routes coding agents and always-on desktop daemons to local backends: `llama-server`, in-process `libllama` plus `libggml-xdna.so` speculative workers, and `flm serve` SystemOne sidecars.
 
-Status: `loomd` is the daily router on `127.0.0.1:8080` and starts, swaps, and unloads backends from `loom.toml`. Default chat stays gemma. The 72B + 1.5B hybrid-spec worker is a named catalog model (`qwen2.5-72b-spec`). Routing, slot class, spill, NPU leases, Anthropic `/v1/messages`, memguard, and `local_spec_ffi` come from `loom.toml`. `GET /v1/models` lists worker `models` and `aliases` with loaded state. `GET /running` and `POST /api/models/unload` report and drop loaded models. SIGHUP reloads config without dropping the listener. On the 72B + 1.5B code-edit bench, `ROCm0` target plus `XDNA0` draft reached 1.31x wall-clock tok/s. Exact greedy text can still split on the llama.cpp speculative-verify hairline ties tracked as `bd-ywc`.
+Status: `loomd` is the daily router on `127.0.0.1:8080` and starts, swaps, and unloads backends from `loom.toml`. Default chat stays gemma. Routing, slot class, spill, NPU leases, Anthropic `/v1/messages`, memguard, and `local_spec_ffi` come from `loom.toml`. `GET /v1/models` lists worker `models` and `aliases` with loaded state. `GET /running` and `POST /api/models/unload` report and drop loaded models. SIGHUP reloads config without dropping the listener. The earlier 72B + 1.5B hybrid-spec pair is no longer a daily catalog model.
 
 ## Docs
 

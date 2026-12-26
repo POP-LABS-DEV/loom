@@ -18,7 +18,7 @@ On this laptop `gpu-kev` stays `loadable = false`. A busy NPU still selects that
 
 ## Chat and embeddings
 
-Chat stays on `gpu-primary` and the named `hybrid-spec` worker. `gpu-qwen` stays in the catalog with `loadable = false`. Embeddings stay on `gpu-embed-8b` and `gpu-embed-4b`. Rerank stays on `gpu-rerank`. Audio transcription stays on `gpu-asr`. Those workers are separate from the SystemOne table.
+Chat stays on `gpu-primary`. `gpu-qwen` stays in the catalog with `loadable = false`. Embeddings stay on `gpu-embed-8b` and `gpu-embed-4b`. Rerank stays on `gpu-rerank`. Audio transcription stays on `gpu-asr`. Those workers are separate from the SystemOne table.
 
 M5 names the SystemOne classify cascade with catalog aliases `auto` and `auto-code`. That cascade may run a live `/v1/systemone` classify. The local tiers stay config-driven. The cloud tier stays off, and cloud tests use a mock. M5 also puts `/v1/embeddings`, `/v1/rerank`, and `/v1/audio/transcriptions` on the same arbiter and memguard path as `/v1/systemone`.
 

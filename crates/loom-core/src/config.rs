@@ -1637,8 +1637,9 @@ mod tests {
             audio.match_path.as_deref(),
             Some("/v1/audio/transcriptions")
         );
-        let hybrid = cfg.worker("hybrid-spec").unwrap();
-        assert_eq!(hybrid.speculation_profile(), SpeculationProfile::XdnaSuffix);
+        assert!(cfg.worker("hybrid-spec").is_err());
+        assert!(cfg.worker_for_model("qwen2.5-72b").is_none());
+        assert!(cfg.worker_for_model("hybrid-spec").is_none());
     }
 
     #[test]

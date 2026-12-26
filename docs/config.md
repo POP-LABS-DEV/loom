@@ -126,7 +126,7 @@ Supervisor keys live on each worker: `command` argv, `health_path`, `ttl_s`, `gr
 
 SystemOne workers use `kind = "flm_systemone_http"` or `kind = "systemone_http"` and answer `POST /v1/systemone`. See [systemone.md](systemone.md).
 
-A `local_spec_ffi` worker reads `target_model`, `draft_model`, `target_device`, `draft_device`, `k_min`, `k_max`, `enable_prompt_lookup`, and `npu_priority`. `engine` is `llama` or `mock`. The llama engine also needs `llama_lib_dir`, and can take `ggml_backend_dir`, `xdna_backend`, `n_ctx`, and `n_gpu_layers`. The supervisor loads that worker in process on the first request. The default chat route stays on the configured GPU worker until a client names the hybrid-spec catalog model.
+A `local_spec_ffi` worker reads `target_model`, `draft_model`, `target_device`, `draft_device`, `k_min`, `k_max`, `enable_prompt_lookup`, and `npu_priority`. `engine` is `llama` or `mock`. The llama engine also needs `llama_lib_dir`, and can take `ggml_backend_dir`, `xdna_backend`, `n_ctx`, and `n_gpu_layers`. The supervisor loads that worker in process on the first request. The default chat route stays on the configured GPU worker until a client names a speculative catalog model.
 
 `loom-memguard` arms the configured `psi_trigger` on `/proc/pressure/memory` when the kernel accepts it, then samples `MemAvailable`, PSI, GPU GTT usage, and `ai-inference.slice` `memory.high`. Stage 1 drains tmpfs spill. Stage 2 rejects large loads and unloads supervised workers, plus any unsupervised worker that sets `unload_path`. Stage 2 and stage 3 update Prometheus `loom_memory_pressure_stage`. Supervised daily workers unload by stopping the process; `unload_path` is the hook for an already-running HTTP backend. OS slice policy stays in `px13-mem`.
 

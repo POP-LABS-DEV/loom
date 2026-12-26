@@ -277,30 +277,6 @@ command = [
   "-c", "16384", "-b", "2048", "-ub", "512",
 ]
 
-[[worker]]
-id = "hybrid-spec"
-kind = "local_spec_ffi"
-engine = "llama"
-speculation_profile = "xdna-suffix"
-group = "local-llm"
-ttl_s = 1800
-target_model = "$HOME/.cache/xdna/models/qwen2.5-72b-instruct-q4_k_m-00001-of-00012.gguf"
-draft_model = "$HOME/.cache/xdna/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
-target_device = "ROCm0"
-draft_device = "XDNA0"
-xclbin_owner = "ggml-xdna"
-npu_priority = "interactive"
-k_min = 1
-k_max = 8
-enable_prompt_lookup = true
-llama_lib_dir = "$HOME/Engineering/llama.cpp/build/bin"
-ggml_backend_dir = "$HOME/Engineering/llama.cpp/build/bin"
-xdna_backend = "$HOME/Engineering/xdna/build/libggml-xdna.so"
-n_ctx = 2048
-n_gpu_layers = 999
-models = ["qwen2.5-72b-spec"]
-aliases = ["hybrid-spec", "spec", "qwen2.5-72b"]
-
 [[route]]
 name = "systemone-gateway"
 match_path = "/v1/systemone"

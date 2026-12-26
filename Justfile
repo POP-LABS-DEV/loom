@@ -52,13 +52,19 @@ flm:
 run:
     cargo run -p loomd -- --config loom.toml
 
-# M4 live greedy/spec bench. Paths come from $HOME; override with env vars.
-spec_target := env_var_or_default("LOOM_SPEC_TARGET", home / ".cache/xdna/models/qwen2.5-72b-instruct-q4_k_m-00001-of-00012.gguf")
-spec_draft := env_var_or_default("LOOM_SPEC_DRAFT", home / ".cache/xdna/models/qwen2.5-1.5b-instruct-q4_k_m.gguf")
+# Live greedy/spec bench. Set LOOM_SPEC_TARGET and LOOM_SPEC_DRAFT to local GGUFs.
+spec_target := env_var_or_default("LOOM_SPEC_TARGET", "")
+spec_draft := env_var_or_default("LOOM_SPEC_DRAFT", "")
 llama_lib_dir := home / "Engineering/llama.cpp/build/bin"
 xdna_backend := home / "Engineering/xdna/build/libggml-xdna.so"
 
 spec-bench:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "{{spec_target}}" || -z "{{spec_draft}}" ]]; then
+      echo "set LOOM_SPEC_TARGET and LOOM_SPEC_DRAFT to local GGUF paths" >&2
+      exit 1
+    fi
     LD_LIBRARY_PATH={{llama_lib_dir}}:{{home}}/Engineering/xdna/build \
     cargo run -q -p loom-spec --bin loom-spec-bench --release -- \
       --target-model {{spec_target}} \
