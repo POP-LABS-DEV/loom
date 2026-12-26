@@ -163,7 +163,7 @@ All NPU consumers declare a priority class (or acquire an explicit lease via `PO
 
 1. **Exclusive `.xclbin` Ownership:** `NpuLeaseManager` tracks the currently active `xclbin_owner` (`FlmSystemOne` vs. `GgmlXdnaSpec` vs. `IronWhisper`). Before transitioning owners:
    * Drain in-flight requests on the outgoing owner (bounded by `handoff_drain_ms`, default $500\text{ ms}$).
-   * Trigger explicit context release (e.g., `flm` unload API / idle-TTL expiry or `ggml-xdna` context release) and verify loom-managed `/dev/accel/accel0` holders have released before granting the incoming lease. Unmanaged openers such as voxtype do not keep a leftover loom owner pinned. An idle leftover owner with `inflight=0` yields to P1 or P2 without waiting for `flm_idle_unload_s`.
+   * Trigger explicit context release (e.g., `flm` unload API / idle-TTL expiry or `ggml-xdna` context release) and verify loom-managed `/dev/accel/accel0` holders have released before granting the incoming lease. Unmanaged openers such as voxtype, and GPU `llama-server` children that only probe the device through ROCm, do not keep a leftover loom owner pinned. An idle leftover owner with `inflight=0` yields to P1 or P2 without waiting for `flm_idle_unload_s`.
 2. **Power-Aware Fallback (`/sys/class/power_supply/AC*/online`):**
    * **On Battery (`AC == 0`):** Prefer deferring `P2 background` `/v1/systemone` jobs until `XDNA0` is free rather than waking the 8060S GPU rail ($50\text{--}65\text{ W}$ vs. $\sim 2\text{--}6\text{ W}$ on NPU).
    * **On AC Power (`AC == 1`):** Immediately spill overflowing `/v1/systemone` requests to a separate `Vulkan0` (`RADV`) worker or secondary server (`kev-4b` on ROCm) so background queues never stall.

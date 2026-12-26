@@ -418,7 +418,21 @@ pub fn device_refcount_hint(device_path: Option<&str>) -> Option<u32> {
 }
 
 fn opener_holds_loom_context(pid: &str, self_pid: &str) -> bool {
-    process_is_flm(pid) || is_descendant_of(pid, self_pid)
+    // GPU llama-server children open /dev/accel/accel0 through ROCm/HSA
+    // without holding an XDNA xclbin. Count flm, plus loomd descendants
+    // that actually map an xdna runtime.
+    process_is_flm(pid) || (is_descendant_of(pid, self_pid) && process_maps_xdna(pid))
+}
+
+fn process_maps_xdna(pid: &str) -> bool {
+    let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    maps.lines().any(|line| {
+        line.contains("libggml-xdna")
+            || line.contains("libxdna-parakeet")
+            || line.contains("libxdna.so")
+    })
 }
 
 fn process_is_flm(pid: &str) -> bool {
@@ -484,8 +498,9 @@ fn count_device_openers(device_path: &str) -> u32 {
         if pid == self_pid {
             continue;
         }
-        // Unmanaged openers such as voxtype can keep accel0 open without
-        // holding a loom xclbin context. Only loomd descendants and flm
+        // Unmanaged openers such as voxtype, and GPU llama-server children
+        // that only probe accel0 through ROCm, do not hold a loom xclbin
+        // context. Only flm and loomd descendants that map an xdna runtime
         // should block idle release or owner handoff.
         if !opener_holds_loom_context(pid, &self_pid) {
             continue;
@@ -707,6 +722,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_unload_clears_owner_despite_gpu_descendant_opener() {
+        let dir = std::env::temp_dir().join(format!("loom-idle-gpu-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let power = dir.join("online");
+        fs::write(&power, "1\n").unwrap();
+        let device = dir.join("accel");
+        fs::write(&device, "").unwrap();
+        let opener = GpuDescendantOpener::spawn(&device);
+        let mut config = cfg(power.to_str().unwrap());
+        config.device_path = Some(device.to_string_lossy().into_owned());
+        config.flm_idle_unload_s = Some(0);
+        let mgr = NpuLeaseManager::new(config);
+        let held = mgr
+            .acquire(LeaseRequest {
+                owner: "ggml-xdna".into(),
+                priority: NpuPriority::Interactive,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        mgr.release_id(held.id()).await;
+        mgr.idle_unload_if_due().await;
+        assert_eq!(mgr.snapshot().await.owner, None);
+        drop(opener);
+    }
+
+    #[tokio::test]
     async fn idle_unload_clears_owner_despite_unmanaged_opener() {
         let dir = std::env::temp_dir().join(format!("loom-idle-fd-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -730,6 +772,40 @@ mod tests {
         mgr.release_id(held.id()).await;
         mgr.idle_unload_if_due().await;
         assert_eq!(mgr.snapshot().await.owner, None);
+        drop(opener);
+    }
+
+    #[tokio::test]
+    async fn handoff_succeeds_despite_gpu_descendant_opener() {
+        let dir = std::env::temp_dir().join(format!("loom-handoff-gpu-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let power = dir.join("online");
+        fs::write(&power, "1\n").unwrap();
+        let device = dir.join("accel");
+        fs::write(&device, "").unwrap();
+        let opener = GpuDescendantOpener::spawn(&device);
+        let mut config = cfg(power.to_str().unwrap());
+        config.device_path = Some(device.to_string_lossy().into_owned());
+        let mgr = NpuLeaseManager::new(config);
+        let first = mgr
+            .acquire(LeaseRequest {
+                owner: "ggml-xdna".into(),
+                priority: NpuPriority::Interactive,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        mgr.release_id(first.id()).await;
+        let second = mgr
+            .acquire(LeaseRequest {
+                owner: "flm".into(),
+                priority: NpuPriority::Background,
+                fallback_worker: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mgr.snapshot().await.owner.as_deref(), Some("flm"));
+        mgr.release_id(second.id()).await;
         drop(opener);
     }
 
@@ -765,6 +841,37 @@ mod tests {
         assert_eq!(mgr.snapshot().await.owner.as_deref(), Some("flm"));
         mgr.release_id(second.id()).await;
         drop(opener);
+    }
+
+    struct GpuDescendantOpener {
+        child: std::process::Child,
+    }
+
+    impl GpuDescendantOpener {
+        fn spawn(path: &std::path::Path) -> Self {
+            let child = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(
+                    r#"
+import os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+time.sleep(60)
+os.close(fd)
+"#,
+                )
+                .arg(path)
+                .spawn()
+                .expect("spawn gpu descendant opener");
+            std::thread::sleep(Duration::from_millis(50));
+            Self { child }
+        }
+    }
+
+    impl Drop for GpuDescendantOpener {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 
     struct UnmanagedOpener {
