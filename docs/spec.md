@@ -10,7 +10,7 @@ Local agentic coding and desktop automation hammer heterogeneous NPU $+$ iGPU ha
 
 1. **Primary coding session:** Holds a massive **$40\text{k}\text{--}100\text{k}$ token** KV cache representing the system prompt, repo context, tool definitions, and multi-turn edit history.
 2. **Ephemeral subagents:** Background bursts (`explore`, `title`, `summary`, `compaction`, commit-message generation, embeddings) with different system prompts or truncated prefixes.
-3. **Concurrent NPU consumers:** Always-on SystemOne daemons (`file-golem`, `fs-guard` pre-tool command checks, screenshot routing) running `d1-omni` on `flm serve` compete for `/dev/accel/accel0` against `libggml-xdna.so` speculative drafting and Voxtype Whisper encoding.
+3. **Concurrent NPU consumers:** Always-on SystemOne daemons (`file-golem`, `fs-guard` pre-tool command checks, screenshot routing) running `d1-omni` on `flm serve` compete for `/dev/accel/accel0` against `libggml-xdna.so` speculative drafting and Voxtype Parakeet encoding.
 
 ### Why Default `llama-server` & Existing Proxies Fall Short
 
@@ -155,13 +155,13 @@ All NPU consumers declare a priority class (or acquire an explicit lease via `PO
 
 | Priority | Class | Typical Consumers | Arbitration & Fallback Policy |
 | :--- | :--- | :--- | :--- |
-| **P0** | `realtime` | Voxtype Whisper encoder (`libxdna`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to `Vulkan0` (`RADV`, $< 5\text{ ms}$ init) if P1 is mid-decode burst. |
+| **P0** | `realtime` | Voxtype Parakeet encoder (`libxdna-parakeet`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to the ONNX encoder if P1 is mid-decode burst. Voxtype takes `POST /v1/npu/lease` as `owner=voxtype` for each live encode window. |
 | **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is drafting a $32\text{B}\text{--}70\text{B}$ session, concurrent `fs-guard` `/v1/systemone` calls transparently route to a warm `Vulkan0` or remote `kev-4b` fallback so zero NPU context swap occurs. |
 | **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including a leftover owner with `inflight=0`. When P0/P1 holds the lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
 
 #### Clean XRT Context Handoff & Power-Source Policy
 
-1. **Exclusive `.xclbin` Ownership:** `NpuLeaseManager` tracks the currently active `xclbin_owner` (`FlmSystemOne` vs. `GgmlXdnaSpec` vs. `IronWhisper`). Before transitioning owners:
+1. **Exclusive `.xclbin` Ownership:** `NpuLeaseManager` tracks the currently active `xclbin_owner` (`FlmSystemOne` vs. `GgmlXdnaSpec` vs. `voxtype`). Before transitioning owners:
    * Drain in-flight requests on the outgoing owner (bounded by `handoff_drain_ms`, default $500\text{ ms}$).
    * Trigger explicit context release (e.g., `flm` unload API / idle-TTL expiry or `ggml-xdna` context release) and verify loom-managed `/dev/accel/accel0` holders have released before granting the incoming lease. Unmanaged openers such as voxtype, and GPU `llama-server` children that only probe the device through ROCm, do not keep a leftover loom owner pinned. An idle leftover owner with `inflight=0` yields to P1 or P2 without waiting for `flm_idle_unload_s`.
 2. **Power-Aware Fallback (`/sys/class/power_supply/AC*/online`):**
@@ -210,7 +210,7 @@ Local-only traffic never enters this path. The M1/M2 0-alloc SSE guarantee stays
 
 ### 3.11 Power, thermal, and fleet routing plus response caching
 
-* **Policy inputs.** Subscribe to UPower over D-Bus and read `amdgpu` `hwmon` junction temperature and wattage. AC plus cool keeps full 8060S (`ROCm0` / `Vulkan0`) plus `XDNA0` drafting. Battery or thermal throttle uses an eco quant or NPU prefill on this laptop, or a reachable configured remote worker.
+* **Policy inputs.** Subscribe to UPower over D-Bus and read `amdgpu` `hwmon` junction temperature and wattage. AC plus cool keeps full 8060S (`ROCm0` / `Vulkan0`) plus `XDNA0` drafting. Battery or thermal throttle uses an eco quant on this laptop, or a reachable configured remote worker. GPU race-to-idle is the measured prefill policy; `XDNA0` stays on draft, encoder, and resident INT8 work.
 * **Remote workers.** Fleet spill is not T630-specific. Any configured server can receive requests through `kind = "remote_http"`: a home bare-metal box such as the Dell T630, a personal-cloud VM, or a cloud-hosted GPU machine that speaks OpenAI-compatible HTTP. The same `loomd` binary can run on that server as the remote worker, supervising that machine's backends the way laptop `loomd` already does. Laptop `loomd` stays the client-facing router. Endpoints, auth env vars, and trust class live in `loom.toml`. No host is hardcoded.
 * **Trust classes.** `trust = "lan"` or `"wireguard"` is a private path and does not use cloud frontier APIs. `trust = "hosted"` leaves the machine for a third-party GPU host, so TLS, auth, and the cloud budget apply. Unreachable remotes fall back to the local eco path and stamp `X-Loom-Fallback-Reason: remote_unreachable`. `[power].spill_workers` lists the remote worker ids to try. An empty list keeps work on this laptop.
 * **Frontier APIs stay separate.** Anthropic, OpenAI, and Gemini remain the M6 cloud egress path with scrub and `daily_budget_usd = 0`. A rented GPU box running `llama-server` or `loomd` is a remote worker, not a frontier API.

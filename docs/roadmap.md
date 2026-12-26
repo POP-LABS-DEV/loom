@@ -6,7 +6,7 @@ This plan follows the source spec milestones and makes them operational. M1–M4
 
 | Sibling | What `loom` needs from it | When |
 | --- | --- | --- |
-| `~/Engineering/xdna` | P0 tile proof, then `libxdna` / `flm` SystemOne, then `libggml-xdna.so` P3b | M1 can passthrough to `flm`; M3 needs a real NPU device; M4 needs P3b |
+| `~/Engineering/xdna` | P0 tile proof, then `libxdna` / `flm` SystemOne, then `libggml-xdna.so` P3b, then P4 Parakeet Voxtype | M1 can passthrough to `flm`; M3 needs a real NPU device; M4 needs P3b; P4 is complete |
 | `~/Engineering/llama.cpp` | `llama-server` with `--parallel`, `/slots` save/restore, `/models/load` and `/models/unload` | M1 passthrough; M2 slot pinning; M3 spill |
 | FastFlowLM (`flm serve`) | SystemOne HTTP on the configured port (example `52625`) | M1 `/v1/systemone` |
 | `~/Engineering/px13-mem` | `ai-inference.slice`, `LimitMEMLOCK=infinity`, later `ram-profile` calling `/v1/admin/memory-budget` | Slice placement can precede M1; memguard is coupled to M3 |

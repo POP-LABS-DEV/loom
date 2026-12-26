@@ -8,13 +8,13 @@ All NPU consumers declare a priority class, or acquire an explicit lease via `PO
 
 | Priority | Class | Typical consumers | Arbitration and fallback policy |
 | --- | --- | --- | --- |
-| **P0** | `realtime` | Voxtype Whisper encoder (`libxdna`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to `Vulkan0` (`RADV`, under 5 ms init) if P1 is mid-decode burst. |
+| **P0** | `realtime` | Voxtype Parakeet encoder (`libxdna-parakeet`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to the ONNX encoder if P1 is mid-decode burst. Voxtype takes `POST /v1/npu/lease` as `owner=voxtype` for each live encode window. |
 | **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is drafting a 32B–70B session, concurrent `fs-guard` `/v1/systemone` calls transparently route to a warm `Vulkan0` or remote `kev-4b` fallback so zero NPU context swap occurs. |
 | **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including when a previous owner string is still recorded with `inflight=0`. When P0/P1 holds an in-flight lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
 
 ## Clean XRT context handoff
 
-`NpuLeaseManager` tracks the currently active `xclbin_owner` (`FlmSystemOne` vs. `GgmlXdnaSpec` vs. `IronWhisper`). Before transitioning owners:
+`NpuLeaseManager` tracks the currently active `xclbin_owner` (`FlmSystemOne` vs. `GgmlXdnaSpec` vs. `voxtype`). Before transitioning owners:
 
 1. Drain in-flight requests on the outgoing owner, bounded by `handoff_drain_ms` (default 500 ms).
 2. Trigger explicit context release (for example the `flm` unload API, idle-TTL expiry, or `ggml-xdna` context release).

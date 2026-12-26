@@ -4,7 +4,7 @@
 
 ## `~/Engineering/xdna`
 
-`xdna` is the NPU runtime: `libxdna`, `registry.toml`, and `libggml-xdna.so`. `px13-face` already points at that path. `loom` M4 needs `ggml-xdna` P3b for the in-process speculative worker. `loom` M1 can start with a thin `/v1/systemone` passthrough to `flm serve` before `libggml-xdna.so` exists.
+`xdna` is the NPU runtime: `libxdna`, `registry.toml`, `libggml-xdna.so`, and `libxdna-parakeet.so`. `px13-face` already points at that path. `loom` M4 needs `ggml-xdna` P3b for the in-process speculative worker. P4 runs the live Voxtype Parakeet encoder on `XDNA0`. `loom` M1 can start with a thin `/v1/systemone` passthrough to `flm serve` before `libggml-xdna.so` exists.
 
 The multitenancy research in `~/Engineering/xdna/docs/multitenancy.md` assigns `/dev/accel/accel0` arbitration to `loom`. Desktop consumers call `loom` rather than `flm` ports.
 
@@ -25,7 +25,7 @@ Compositor protection must survive a `loomd` crash. That is why Layers 1, 2, and
 ## Desktop consumers
 
 - `file-golem` (P3.5) and `fs-guard` (P3.3) should call `POST /v1/systemone` on `loom` as soon as M1 lands.
-- Voxtype Whisper encoding is a P0 realtime NPU consumer.
+- Voxtype Parakeet encoding is a P0 realtime NPU consumer. It takes a loom lease for each live encode window.
 - `bastion` is the coding-agent sandbox on Track A of the xdna multitenancy research. It does not sit on the `loom` request path.
 - Sentinel is unimplemented. `loom-scrub` starts from a local fixture policy; Sentinel and `fs-policy.toml` can supply rules later. WarTable consumes the flight-recorder schema. `hypr-agentd` remains the desktop agent runtime. Any configured `remote_http` worker can receive spill, including the Dell T630, a personal-cloud VM, or a hosted GPU box. Colab-style runtimes are an M7 batch lane, not interactive spill.
 - Loom does not own vector search, RAG chunking, agent loops, or MCP tool execution.

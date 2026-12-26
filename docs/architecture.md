@@ -10,7 +10,7 @@ Local agentic coding and desktop automation hammer heterogeneous NPU plus iGPU h
 
 1. **Primary coding session.** Holds a 40k–100k token KV cache for the system prompt, repo context, tool definitions, and multi-turn edit history.
 2. **Ephemeral subagents.** Background bursts (`explore`, `title`, `summary`, `compaction`, commit-message generation, embeddings) with different system prompts or truncated prefixes.
-3. **Concurrent NPU consumers.** Always-on SystemOne daemons (`file-golem`, `fs-guard` pre-tool command checks, screenshot routing) running `d1-omni` on `flm serve` compete for `/dev/accel/accel0` against `libggml-xdna.so` speculative drafting and Voxtype Whisper encoding.
+3. **Concurrent NPU consumers.** Always-on SystemOne daemons (`file-golem`, `fs-guard` pre-tool command checks, screenshot routing) running `d1-omni` on `flm serve` compete for `/dev/accel/accel0` against `libggml-xdna.so` speculative drafting and Voxtype Parakeet encoding.
 
 ## Why default `llama-server` and existing proxies fall short
 
