@@ -1586,17 +1586,31 @@ mod tests {
     }
 
     #[test]
-    fn production_systemone_route_names_gpu_kev_fallback() {
+    fn production_systemone_routes_have_no_gpu_fallback() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../loom.toml");
         let cfg = Config::load(path).unwrap();
-        let route = cfg
-            .route
-            .iter()
-            .find(|route| route.name == "systemone-gateway")
-            .expect("systemone-gateway");
-        assert_eq!(route.fallback_worker.as_deref(), Some("gpu-kev"));
-        let kev = cfg.worker("gpu-kev").unwrap();
-        assert!(!kev.is_loadable());
+        assert!(cfg.worker("gpu-kev").is_err());
+        assert!(cfg.worker_for_model("kev").is_none());
+        assert!(cfg.worker_for_model("kev-4b").is_none());
+        assert!(cfg.worker_for_model("mammoth-1").is_some());
+        assert_eq!(
+            cfg.worker_for_model("mammoth")
+                .map(|worker| worker.id.as_str()),
+            Some("gpu-mammoth")
+        );
+        for name in [
+            "systemone-gateway",
+            "systemone-models",
+            "systemone-decisions",
+        ] {
+            let route = cfg
+                .route
+                .iter()
+                .find(|route| route.name == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(route.target_worker.as_deref(), Some("npu-systemone"));
+            assert!(route.fallback_worker.is_none());
+        }
         let gemma = cfg.worker("gpu-primary").unwrap();
         assert!(gemma.command.iter().any(|arg| arg == "--kv-unified"));
         let kv = cfg.kv_accounting(gemma);

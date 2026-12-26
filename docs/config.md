@@ -41,11 +41,11 @@ xclbin_owner = "flm"
 models = ["d1-omni:600m", "d1-omni:2b", "d1:2b", "d3:0.8b"]
 
 [[worker]]
-id = "gpu-systemone-fallback"
+id = "gpu-mammoth"
 kind = "systemone_http"
-endpoint = "http://127.0.0.1:8083" # Lightweight RADV Vulkan0 or remote kev-4b server
-device_class = "Vulkan0"
-models = ["d1-omni:600m", "kev-4b"]
+endpoint = "http://127.0.0.1:8083" # Explicit GPU decision model; named by the client
+device_class = "ROCm0"
+models = ["mammoth-1"]
 
 [[worker]]
 id = "npu-resident"
@@ -72,7 +72,6 @@ enable_prompt_lookup = true
 name = "systemone-gateway"
 match_path = "/v1/systemone"
 target_worker = "npu-systemone"
-fallback_worker = "gpu-systemone-fallback"
 respect_priority_header = true   # Uses X-Loom-Priority: realtime|interactive|background
 
 [[route]]
@@ -124,7 +123,7 @@ eco_lane_value = "eco"
 
 Supervisor keys live on each worker: `command` argv, `health_path`, `ttl_s`, `group`, `resident`, `loadable`, and `env`. `$HOME` and `${HOME}` expand when the config loads, so committed TOML does not store a home directory. `[supervisor]` sets `default_ttl_s` and `health_timeout_s`. `[[group]]` marks exclusive swap sets. `loomd` starts the matching backend, waits for `/health`, swaps exclusive group members, and unloads idle non-resident workers. `loadable = false` keeps a catalog name and refuses the load. `GET /running` lists live workers. `POST /api/models/unload` stops them. SIGHUP reloads a parseable config without dropping the listener.
 
-SystemOne workers use `kind = "flm_systemone_http"` or `kind = "systemone_http"` and answer `POST /v1/systemone`. See [systemone.md](systemone.md).
+SystemOne workers use `kind = "flm_systemone_http"` or `kind = "systemone_http"` and answer `POST /v1/systemone`. Production SystemOne routes omit `fallback_worker`. A busy NPU waits for the lease and then returns `503`. `mammoth-1` runs when a client names it. See [systemone.md](systemone.md).
 
 A `local_spec_ffi` worker reads `target_model`, `draft_model`, `target_device`, `draft_device`, `k_min`, `k_max`, `enable_prompt_lookup`, and `npu_priority`. `engine` is `llama` or `mock`. The llama engine also needs `llama_lib_dir`, and can take `ggml_backend_dir`, `xdna_backend`, `n_ctx`, and `n_gpu_layers`. The supervisor loads that worker in process on the first request. The default chat route stays on the configured GPU worker until a client names a speculative catalog model.
 

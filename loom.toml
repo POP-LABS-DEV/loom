@@ -220,7 +220,7 @@ command = [
   "-c", "8192", "-b", "2048", "-ub", "512",
 ]
 
-# SystemOne: NPU primary, then GPU decision models.
+# SystemOne: NPU primary. mammoth-1 is an explicit GPU decision model.
 # These workers answer POST /v1/systemone. They are not chat models.
 [[worker]]
 id = "npu-systemone"
@@ -238,24 +238,6 @@ command = [
   "$HOME/.local/bin/flm",
   "serve", "--decision", "d1-omni:2b",
   "--host", "127.0.0.1", "--port", "52625",
-]
-
-[[worker]]
-id = "gpu-kev"
-kind = "systemone_http"
-endpoint = "http://127.0.0.1:8086"
-device_class = "ROCm0"
-models = ["kev-4b"]
-aliases = ["kev", "router"]
-loadable = false
-health_path = "/health"
-env = { ROCBLAS_USE_HIPBLASLT = "1", LD_LIBRARY_PATH = "$HOME/Engineering/llama.cpp/build/bin" }
-command = [
-  "$HOME/Engineering/llama.cpp/build/bin/llama-server",
-  "--host", "127.0.0.1", "--port", "8086",
-  "-m", "$HOME/Models/SystemOnes/kev-4b/Kev-4B-Q8_0.gguf",
-  "-ngl", "999", "-lm", "none", "-fa", "on",
-  "-c", "16384", "-b", "2048", "-ub", "512",
 ]
 
 [[worker]]
@@ -282,7 +264,6 @@ name = "systemone-gateway"
 match_path = "/v1/systemone"
 protocol = "systemone"
 target_worker = "npu-systemone"
-fallback_worker = "gpu-kev"
 respect_priority_header = true
 
 [[route]]
@@ -290,14 +271,12 @@ name = "systemone-models"
 match_path_prefix = "/v1/systemone/"
 protocol = "systemone"
 target_worker = "npu-systemone"
-fallback_worker = "gpu-kev"
 
 [[route]]
 name = "systemone-decisions"
 match_path = "/v1/decisions"
 protocol = "systemone"
 target_worker = "npu-systemone"
-fallback_worker = "gpu-kev"
 
 [[route]]
 name = "embeddings"

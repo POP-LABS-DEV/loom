@@ -7,14 +7,13 @@ SystemOne models answer typed questions on `POST /v1/systemone`. They are not ch
 | Worker | Kind | Role | Example port |
 | --- | --- | --- | --- |
 | `npu-systemone` | `flm_systemone_http` | Primary. `flm serve --decision d1-omni:2b` on XDNA0 | `52625` |
-| `gpu-kev` | `systemone_http` | GPU fallback. `kev-4b` | `8086` |
-| `gpu-mammoth` | `systemone_http` | Larger GPU decision model. `mammoth-1` | `8083` |
+| `gpu-mammoth` | `systemone_http` | GPU decision model. `mammoth-1` when a client names it | `8083` |
 
-A request `model` selects the worker that owns that name or alias. A `/v1/systemone` request with no model uses `npu-systemone`, and the route `fallback_worker` is `gpu-kev`.
+A request `model` selects the worker that owns that name or alias. A `/v1/systemone` request with no model uses `npu-systemone`. The SystemOne routes omit `fallback_worker`.
 
-`kev-4b` is a GPU GGUF today. It is the SystemOne fallback, not a chat model. git-guard keeps `[llm] enabled = false` until kev runs on the NPU.
+`mammoth-1` is an explicit GPU decision model. Naming `mammoth-1`, `mammoth`, `decider`, or `systemone` routes to `gpu-mammoth`. It is not an automatic fallback when the NPU is busy. `gpu-mammoth` shares the exclusive `local-llm` group with gemma, so loading mammoth unloads gemma.
 
-On this laptop `gpu-kev` stays `loadable = false`. A busy NPU still selects that fallback worker, and `loomd` then refuses the load. An idle leftover `ggml-xdna` owner with no in-flight work does not count as busy: background SystemOne hands off to `npu-systemone`. Fallback stays configured and documented; it does not serve kev until that worker is enabled. A down `flm` process does not fall back to kev.
+On this laptop a busy NPU has no GPU SystemOne fallback. P2 on battery still defers. With no fallback, a busy NPU waits for the lease and then returns `503`. Gemma stays loaded. An idle leftover `ggml-xdna` owner with no in-flight work does not count as busy: background SystemOne hands off to `npu-systemone`. A down `flm` process does not start a GPU worker.
 
 ## Chat and embeddings
 
@@ -22,4 +21,4 @@ Chat stays on `gpu-primary`. `gpu-qwen` stays in the catalog with `loadable = fa
 
 M5 names the SystemOne classify cascade with catalog aliases `auto` and `auto-code`. That cascade may run a live `/v1/systemone` classify. The local tiers stay config-driven. The cloud tier stays off, and cloud tests use a mock. M5 also puts `/v1/embeddings`, `/v1/rerank`, and `/v1/audio/transcriptions` on the same arbiter and memguard path as `/v1/systemone`.
 
-`loomd` starts a SystemOne backend when a request needs it, waits until it answers, and unloads it after the idle TTL. `gpu-kev` stays configured with `loadable = false`.
+`loomd` starts a SystemOne backend when a request needs it, waits until it answers, and unloads it after the idle TTL.

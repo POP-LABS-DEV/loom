@@ -9,8 +9,8 @@ All NPU consumers declare a priority class, or acquire an explicit lease via `PO
 | Priority | Class | Typical consumers | Arbitration and fallback policy |
 | --- | --- | --- | --- |
 | **P0** | `realtime` | Voxtype Parakeet encoder (`libxdna-parakeet`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to the ONNX encoder if P1 is mid-decode burst. Voxtype takes `POST /v1/npu/lease` as `owner=voxtype` for each live encode window. |
-| **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is drafting a 32B–70B session, concurrent `fs-guard` `/v1/systemone` calls transparently route to a warm `Vulkan0` or remote `kev-4b` fallback so zero NPU context swap occurs. |
-| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including when a previous owner string is still recorded with `inflight=0`. When P0/P1 holds an in-flight lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
+| **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is busy, concurrent `/v1/systemone` calls wait for the lease. Production SystemOne routes omit `fallback_worker`, so a wait that expires returns `503`. |
+| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including when a previous owner string is still recorded with `inflight=0`. When P0/P1 holds an in-flight lease, P2 on battery defers. On AC, P2 waits for the lease and then returns `503` when no fallback is configured. |
 
 ## Clean XRT context handoff
 
@@ -29,8 +29,8 @@ Exclusive `.xclbin` ownership is required because two processes can share the 6�
 Read `/sys/class/power_supply/AC*/online`.
 
 - **On battery (`AC == 0`).** Prefer deferring P2 background `/v1/systemone` jobs until `XDNA0` is free rather than waking the 8060S GPU rail (50–65 W versus about 2–6 W on the NPU).
-- **On AC power (`AC == 1`).** Immediately spill overflowing `/v1/systemone` requests to a separate `Vulkan0` (`RADV`) worker or a secondary server (`kev-4b` on ROCm) so background queues never stall.
-- **Dual-stack hygiene.** Never run `Vulkan0` and `ROCm0` inside the same worker process. Keep the lightweight SystemOne GPU fallback isolated in its own `Vulkan0` worker process, with zero KFD startup overhead.
+- **On AC power (`AC == 1`).** With no `fallback_worker`, a busy NPU waits for the lease and then returns `503`. `mammoth-1` stays available when a client names it. It is not the automatic fallback.
+- **Dual-stack hygiene.** Never run `Vulkan0` and `ROCm0` inside the same worker process.
 
 The example `[npu_arbiter]` table sets `flm_idle_unload_s = 60`, `handoff_drain_ms = 500`, `battery_defer_p2_ms = 30000`, and `ac_spill_p2_to_fallback = true`.
 
@@ -54,8 +54,7 @@ M5 names that cascade with the catalog aliases `auto` and `auto-code`. The class
 name = "systemone-gateway"
 match_path = "/v1/systemone"
 target_worker = "npu-systemone"
-fallback_worker = "gpu-systemone-fallback"
 respect_priority_header = true   # Uses X-Loom-Priority: realtime|interactive|background
 ```
 
-The `npu-systemone` worker is `flm_systemone_http` at `http://127.0.0.1:52625` with `xclbin_owner = "flm"`. The fallback worker is `systemone_http`. On this laptop that fallback is `gpu-kev` on `8086`, and that worker stays `loadable = false` until kev is enabled. A busy NPU therefore selects the configured fallback and then refuses the load. `mammoth-1` is a separate GPU decision worker on `8083`. See [systemone.md](systemone.md).
+The `npu-systemone` worker is `flm_systemone_http` at `http://127.0.0.1:52625` with `xclbin_owner = "flm"`. Production SystemOne routes omit `fallback_worker`. A busy NPU waits for the lease and then returns `503`. P2 on battery still defers. `mammoth-1` is a separate GPU decision worker on `8083` and runs when a client names it. A route may still set an optional `fallback_worker`. See [systemone.md](systemone.md).

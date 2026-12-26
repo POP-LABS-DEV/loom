@@ -55,9 +55,9 @@ Local agentic coding and desktop automation hammer heterogeneous NPU plus iGPU h
   | SystemOne Pool    | | In-Process Hybrid  | | Primary GPU Pool        |
   | - flm serve       | | Speculative Worker | | llama-server            |
   |   (XDNA0 d1-omni) | | (libllama FFI:     | | (ROCm0 / Vulkan0)       |
-  | - Vulkan0 / remote| |  XDNA0 draft +     | | --parallel N, /slots    |
-  |   burst fallback  | |  ROCm0/Vulkan0     | | (31B-70B models)        |
-  |   (kev-4b / d1)   | |  target verify)    | |                         |
+  | - mammoth-1 when  | |  XDNA0 draft +     | | --parallel N, /slots    |
+  |   a client names  | |  ROCm0/Vulkan0     | | (31B-70B models)        |
+  |   that GPU model  | |  target verify)    | |                         |
   +-------------------+ +--------------------+ +-------------------------+
 ```
 
@@ -69,7 +69,7 @@ Local agentic coding and desktop automation hammer heterogeneous NPU plus iGPU h
 | `loom-radix` | BLAKE3 prefix tree, protected slot leases, LCP plus spill scheduling |
 | `loom-arbiter` | `NpuLeaseManager`, P0/P1/P2 queues, `.xclbin` handoff, AC/battery policy |
 | `loom-spec` | Adaptive-K speculative decoding and suffix-automaton prompt lookup |
-| SystemOne pool | `flm serve` on `XDNA0`, with Vulkan or remote burst fallback |
+| SystemOne pool | `flm serve` on `XDNA0`; `mammoth-1` when a client names it |
 | Hybrid speculative worker | In-process `XDNA0` draft plus `ROCm0`/`Vulkan0` target verify |
 | Primary GPU pool | `llama-server` with `--parallel N` and `/slots` for 31B–70B models |
 | `loom-memguard` | PSI and unified-memory shedding inside `loomd` |

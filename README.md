@@ -14,7 +14,7 @@ Status: `loomd` is the daily router on `127.0.0.1:8080` and starts, swaps, and u
 | [docs/speculative.md](docs/speculative.md) | Speculative draft/verify tiers and subagent offload |
 | [docs/wire.md](docs/wire.md) | Zero-allocation request scan, `writev` splice, and SSE passthrough |
 | [docs/npu-arbiter.md](docs/npu-arbiter.md) | `/v1/systemone`, NPU leases, XRT handoff, and power policy |
-| [docs/systemone.md](docs/systemone.md) | SystemOne workers, kev fallback, and mammoth |
+| [docs/systemone.md](docs/systemone.md) | SystemOne workers, busy-NPU defer, and mammoth |
 | [docs/config.md](docs/config.md) | Example `loom.toml` |
 | [docs/workspace.md](docs/workspace.md) | Intended Cargo workspace crates |
 | [docs/observability.md](docs/observability.md) | Metrics, histograms, and acceptance targets |

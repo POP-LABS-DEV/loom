@@ -57,9 +57,9 @@ Local agentic coding and desktop automation hammer heterogeneous NPU $+$ iGPU ha
   | SystemOne Pool    | | In-Process Hybrid  | | Primary GPU Pool        |
   | - flm serve       | | Speculative Worker | | llama-server            |
   |   (XDNA0 d1-omni) | | (libllama FFI:     | | (ROCm0 / Vulkan0)       |
-  | - Vulkan0 / remote| |  XDNA0 draft +     | | --parallel N, /slots    |
-  |   burst fallback  | |  ROCm0/Vulkan0     | | (31B-70B models)        |
-  |   (kev-4b / d1)   | |  target verify)    | |                         |
+  | - mammoth-1 when  | |  XDNA0 draft +     | | --parallel N, /slots    |
+  |   a client names  | |  ROCm0/Vulkan0     | | (31B-70B models)        |
+  |   that GPU model  | |  target verify)    | |                         |
   +-------------------+ +--------------------+ +-------------------------+
 ```
 
@@ -156,18 +156,18 @@ All NPU consumers declare a priority class (or acquire an explicit lease via `PO
 | Priority | Class | Typical Consumers | Arbitration & Fallback Policy |
 | :--- | :--- | :--- | :--- |
 | **P0** | `realtime` | Voxtype Parakeet encoder (`libxdna-parakeet`), voice command trigger | Preempts P2 immediately; runs on `XDNA0` or falls back to the ONNX encoder if P1 is mid-decode burst. Voxtype takes `POST /v1/npu/lease` as `owner=voxtype` for each live encode window. |
-| **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is drafting a $32\text{B}\text{--}70\text{B}$ session, concurrent `fs-guard` `/v1/systemone` calls transparently route to a warm `Vulkan0` or remote `kev-4b` fallback so zero NPU context swap occurs. |
-| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including a leftover owner with `inflight=0`. When P0/P1 holds the lease, `loom-arbiter` either queues P2 (up to `max_queue_wait_ms`) or spills to `Vulkan0` on AC power. |
+| **P1** | `interactive` | `loom-spec` drafting (`XDNA0`), `fs-guard` pre-tool firewall (`/v1/systemone`) | Holds `XDNA0` during active coding turns. When `XDNA0` is busy, concurrent `/v1/systemone` calls wait for the lease. Production SystemOne routes omit `fallback_worker`, so a wait that expires returns `503`. |
+| **P2** | `background` | `file-golem` (P3.5), screenshot router, notification triage, doc reranking | Runs on `XDNA0` (`flm serve` `d1-omni`) whenever P0/P1 are idle, including a leftover owner with `inflight=0`. When P0/P1 holds the lease, P2 on battery defers. On AC, P2 waits for the lease and then returns `503` when no fallback is configured. |
 
 #### Clean XRT Context Handoff & Power-Source Policy
 
 1. **Exclusive `.xclbin` Ownership:** `NpuLeaseManager` tracks the currently active `xclbin_owner` (`FlmSystemOne` vs. `GgmlXdnaSpec` vs. `voxtype`). Before transitioning owners:
    * Drain in-flight requests on the outgoing owner (bounded by `handoff_drain_ms`, default $500\text{ ms}$).
-   * Trigger explicit context release (e.g., `flm` unload API / idle-TTL expiry or `ggml-xdna` context release) and verify loom-managed `/dev/accel/accel0` holders have released before granting the incoming lease. Unmanaged openers such as voxtype, and GPU `llama-server` children that only probe the device through ROCm, do not keep a leftover loom owner pinned. An idle leftover owner with `inflight=0` yields to P1 or P2 without waiting for `flm_idle_unload_s`.
+   * Trigger explicit context release (e.g., `flm` unload API / idle-TTL expiry or `ggml-xdna` context release) and verify loom-managed `/dev/accel/accel0` holders have released before granting the incoming lease. GPU `llama-server` children that only probe the device through ROCm do not keep a leftover loom owner pinned. An idle leftover owner with `inflight=0` yields to P1 or P2 without waiting for `flm_idle_unload_s`.
 2. **Power-Aware Fallback (`/sys/class/power_supply/AC*/online`):**
    * **On Battery (`AC == 0`):** Prefer deferring `P2 background` `/v1/systemone` jobs until `XDNA0` is free rather than waking the 8060S GPU rail ($50\text{--}65\text{ W}$ vs. $\sim 2\text{--}6\text{ W}$ on NPU).
-   * **On AC Power (`AC == 1`):** Immediately spill overflowing `/v1/systemone` requests to a separate `Vulkan0` (`RADV`) worker or secondary server (`kev-4b` on ROCm) so background queues never stall.
-   * **Dual-Stack Hygiene:** Never run `Vulkan0` and `ROCm0` inside the same worker process; keep lightweight SystemOne GPU fallback isolated in its own `Vulkan0` worker process (zero KFD startup overhead).
+   * **On AC Power (`AC == 1`):** With no `fallback_worker`, a busy NPU waits for the lease and then returns `503`. `mammoth-1` stays available when a client names it. It is not the automatic fallback.
+   * **Dual-Stack Hygiene:** Never run `Vulkan0` and `ROCm0` inside the same worker process.
 3. **Observability Headers:** Every `/v1/systemone` (and `/v1/chat/completions`) response is stamped with:
    * `X-Loom-Device: XDNA0 | Vulkan0 | ROCm0 | Remote | CPU`
    * `X-Loom-Fallback-Reason: none | npu_busy_spec | npu_busy_realtime | backend_timeout | battery_deferred | remote_unreachable | metered_network | cloud_budget`
@@ -191,7 +191,7 @@ These stay off the M1/M2 hot path. They reuse `loom-wire` slabs and `loom-radix`
   * trivial tasks (titles, commit messages, formatting) go to the NPU or a tiny local model
   * standard code edits and debugging go to a local 31B–72B worker on the 8060S
   * high-complexity architecture or debugging stays on the strongest configured local worker while `[autorouter].cloud_worker` is empty
-* The aliases live in `loom.toml`. Daemon logic does not hard-code model names. The classify pass may call live `/v1/systemone`. Cloud cascade stays disabled: no real cloud frontier worker is configured, and tests mock any cloud path so a request cannot spend money. `kev` stays unused until it runs on the NPU. git-guard keeps `[llm] enabled = false`.
+* The aliases live in `loom.toml`. Daemon logic does not hard-code model names. The classify pass may call live `/v1/systemone`. Cloud cascade stays disabled: no real cloud frontier worker is configured, and tests mock any cloud path so a request cannot spend money. git-guard keeps `[llm] enabled = false`.
 * **Stuck-loop detector.** `loom-radix` keeps a rolling BLAKE3 hash of the last $N$ assistant and tool-error turns per `X-Loom-Session`. Three consecutive loop matches fire a configured policy: escalate one turn to a stronger local or cloud tier, inject a short circuit-breaker hint, or emit a Hyprland desktop notification. The detector records the event. It does not execute tools or continue the agent loop.
 
 ### 3.9 Cloud egress boundary, reversible streaming redaction, and cost guardrails
@@ -268,11 +268,11 @@ xclbin_owner = "flm"
 models = ["d1-omni:600m", "d1-omni:2b", "d1:2b", "d3:0.8b"]
 
 [[worker]]
-id = "gpu-systemone-fallback"
+id = "gpu-mammoth"
 kind = "systemone_http"
-endpoint = "http://127.0.0.1:8083" # Lightweight RADV Vulkan0 or remote kev-4b server
-device_class = "Vulkan0"
-models = ["d1-omni:600m", "kev-4b"]
+endpoint = "http://127.0.0.1:8083" # Explicit GPU decision model; named by the client
+device_class = "ROCm0"
+models = ["mammoth-1"]
 
 [[worker]]
 id = "npu-resident"
@@ -299,7 +299,6 @@ enable_prompt_lookup = true
 name = "systemone-gateway"
 match_path = "/v1/systemone"
 target_worker = "npu-systemone"
-fallback_worker = "gpu-systemone-fallback"
 respect_priority_header = true   # Uses X-Loom-Priority: realtime|interactive|background
 
 [[route]]
