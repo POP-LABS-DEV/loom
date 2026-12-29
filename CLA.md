@@ -84,7 +84,3 @@ laws of Canada applicable there.
 
 Open a pull request only if you agree to this CLA. The project may also
 require a Developer Certificate of Origin `Signed-off-by` line on commits.
-
-This CLA is operational project hygiene. It is not a substitute for advice
-from an Ontario lawyer before paid customers, outside contractors, or
-incorporation.
