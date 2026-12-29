@@ -2,3 +2,15 @@
 *.swp
 *~
 .DS_Store
+.beads/
+.beads.gate.lock
+.env
+.env.*
+loom.local.toml
+*.sock
+*.log
+*.trace
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

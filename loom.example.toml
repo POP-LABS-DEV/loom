@@ -1,0 +1,315 @@
+# Example loom configuration.
+# Copy to loom.toml (or loom.local.toml) and adjust paths and model names.
+# loomd owns 127.0.0.1:8080. Backends stay unloaded until started.
+
+[server]
+listen_tcp = "127.0.0.1:8080"
+listen_uds = "/run/loom/loom.sock"
+metrics_addr = "127.0.0.1:9108"
+slab_pool_mb = 256
+slab_bytes = 2097152
+
+[spill]
+dir = "/run/loom/slots"
+max_bytes = "16 GiB"
+min_tokens_to_spill = 8192
+
+[npu_arbiter]
+enabled = true
+device_path = "/dev/accel/accel0"
+power_supply_glob = "/sys/class/power_supply/AC*/online"
+flm_idle_unload_s = 60
+handoff_drain_ms = 500
+battery_defer_p2_ms = 30000
+ac_spill_p2_to_fallback = true
+
+[canonicalize]
+enabled = true
+pin_timestamps = true
+sort_tool_keys = true
+
+[kv]
+unified = true
+cache_idle_slots = true
+
+[prewarm]
+enabled = true
+ac_only = true
+idle_only = true
+checkpoint_prefix = "repo-"
+
+[autorouter]
+enabled = true
+aliases = ["auto", "auto-code"]
+trivial_worker = "gpu-primary"
+standard_worker = "gpu-primary"
+cloud_worker = ""
+
+[stuck_loop]
+enabled = true
+window = 6
+matches = 3
+policy = "hint"
+escalate_worker = ""
+
+[coalesce]
+embeddings_ms = 20
+systemone_ms = 20
+
+[radix]
+primary_token_threshold = 8192
+ephemeral_max_tokens = 256
+ephemeral_token_ceiling = 2048
+
+[headers]
+session = "X-Loom-Session"
+lane = "X-Loom-Lane"
+priority = "X-Loom-Priority"
+eco_lane_value = "eco"
+
+[memory_guard]
+enabled = true
+psi_trigger = "some 150000 1000000"
+sys_mem_soft_gib = 20
+sys_mem_idle_shed_gib = 14
+sys_mem_emergency_gib = 10
+nvme_spill_fallback_dir = "/var/tmp/loom-slots"
+nvme_spill_enabled = false
+notify_on_stage3 = true
+
+[supervisor]
+default_ttl_s = 1800
+health_timeout_s = 180
+
+[[group]]
+id = "local-llm"
+exclusive = true
+
+[[group]]
+id = "resident"
+exclusive = false
+
+[[group]]
+id = "npu-systemone"
+exclusive = false
+
+# Chat
+[[worker]]
+id = "gpu-primary"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8081"
+slots_total = 4
+primary_slots = [0, 1]
+ephemeral_slots = [2, 3]
+slot_save_path = "/run/loom/slots"
+models = ["gemma-3-27b-it"]
+aliases = ["gemma", "general", "auto", "auto-code"]
+group = "local-llm"
+ttl_s = 1800
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1" }
+command = [
+  "llama-server",
+  "--host", "127.0.0.1", "--port", "8081",
+  "-m", "/path/to/models/gemma-3-27b-it/gemma-3-27b-it-Q6_K.gguf",
+  "-ngl", "999", "-fa", "on", "-lm", "none", "-ctk", "q8_0", "-ctv", "q8_0",
+  "-b", "2048", "-ub", "512", "--jinja",
+  "-c", "32768", "--parallel", "4", "--cache-prompt", "--slots",
+  "--kv-unified", "--cache-idle-slots",
+  "--slot-save-path", "/run/loom/slots",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "64",
+]
+
+[[worker]]
+id = "gpu-qwen"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8085"
+slots_total = 4
+primary_slots = [0, 1]
+ephemeral_slots = [2, 3]
+slot_save_path = "/run/loom/slots"
+models = ["qwen2.5-coder-32b-instruct"]
+aliases = ["coder", "coding", "qwen"]
+group = "local-llm"
+loadable = false
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1" }
+command = [
+  "llama-server",
+  "--host", "127.0.0.1", "--port", "8085",
+  "-m", "/path/to/models/qwen2.5-coder-32b-instruct/qwen2.5-coder-32b-instruct-Q4_K_M.gguf",
+  "-ngl", "999", "-fa", "on", "-lm", "none",
+  "-c", "65536", "--parallel", "4", "--jinja",
+  "--cache-prompt", "--slots", "--slot-save-path", "/run/loom/slots",
+]
+
+# Embeddings
+[[worker]]
+id = "gpu-embed-8b"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8082"
+models = ["qwen3-embedding-8b"]
+aliases = ["embed", "embeddings", "embed8"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1" }
+command = [
+  "llama-server",
+  "--host", "127.0.0.1", "--port", "8082",
+  "-m", "/path/to/models/qwen3-embedding-8b/Qwen3-Embedding-8B-Q8_0.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "--embedding", "--pooling", "last",
+  "-c", "32768", "-b", "8192", "-ub", "8192",
+]
+
+[[worker]]
+id = "gpu-embed-4b"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8084"
+models = ["qwen3-embedding-4b"]
+aliases = ["embed4", "embed-fast"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1" }
+command = [
+  "llama-server",
+  "--host", "127.0.0.1", "--port", "8084",
+  "-m", "/path/to/models/qwen3-embedding-4b/Qwen3-Embedding-4B-Q8_0.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "--embedding", "--pooling", "last",
+  "-c", "32768", "-b", "8192", "-ub", "8192",
+]
+
+# Rerank and audio
+[[worker]]
+id = "gpu-rerank"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8087"
+models = ["jina-reranker-v1-tiny-en"]
+aliases = ["rerank", "reranker"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1" }
+command = [
+  "llama-server",
+  "--host", "127.0.0.1", "--port", "8087",
+  "-m", "/path/to/models/jina-reranker-v1-tiny-en/ggml-model-f16.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "--rerank",
+  "-c", "8192", "-b", "2048", "-ub", "512",
+]
+
+[[worker]]
+id = "gpu-asr"
+kind = "llama_server_http"
+endpoint = "http://127.0.0.1:8088"
+models = ["qwen3-asr-0.6b"]
+aliases = ["asr", "whisper", "transcribe"]
+group = "resident"
+resident = true
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1" }
+command = [
+  "llama-server",
+  "--host", "127.0.0.1", "--port", "8088",
+  "-m", "/path/to/models/qwen3-asr-0.6b/Qwen3-ASR-0.6B-Q8_0.gguf",
+  "--mmproj", "/path/to/models/qwen3-asr-0.6b/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "-c", "8192", "-b", "2048", "-ub", "512",
+]
+
+# SystemOne: NPU primary. mammoth-1 is an explicit GPU decision model.
+# These workers answer POST /v1/systemone. They are not chat models.
+[[worker]]
+id = "npu-systemone"
+kind = "flm_systemone_http"
+endpoint = "http://127.0.0.1:52625"
+device_class = "XDNA0"
+xclbin_owner = "flm"
+models = ["d1-omni:2b"]
+aliases = ["d1-omni", "flm"]
+group = "npu-systemone"
+ttl_s = 1800
+health_path = "/health"
+env = { FLM_DISABLE_UPDATE_CHECK = "1" }
+command = [
+  "flm",
+  "serve", "--decision", "d1-omni:2b",
+  "--host", "127.0.0.1", "--port", "52625",
+]
+
+[[worker]]
+id = "gpu-mammoth"
+kind = "systemone_http"
+endpoint = "http://127.0.0.1:8083"
+device_class = "ROCm0"
+models = ["mammoth-1"]
+aliases = ["decider", "mammoth", "systemone"]
+group = "local-llm"
+ttl_s = 300
+health_path = "/health"
+env = { ROCBLAS_USE_HIPBLASLT = "1" }
+command = [
+  "llama-server",
+  "--host", "127.0.0.1", "--port", "8083",
+  "-m", "/path/to/models/mammoth-1/mammoth-1-Q4_K_M-systemone.gguf",
+  "-ngl", "999", "-lm", "none", "-fa", "on",
+  "-c", "16384", "-b", "2048", "-ub", "512",
+]
+
+[[route]]
+name = "systemone-gateway"
+match_path = "/v1/systemone"
+protocol = "systemone"
+target_worker = "npu-systemone"
+respect_priority_header = true
+
+[[route]]
+name = "systemone-models"
+match_path_prefix = "/v1/systemone/"
+protocol = "systemone"
+target_worker = "npu-systemone"
+
+[[route]]
+name = "systemone-decisions"
+match_path = "/v1/decisions"
+protocol = "systemone"
+target_worker = "npu-systemone"
+
+[[route]]
+name = "embeddings"
+match_path = "/v1/embeddings"
+target_worker = "gpu-embed-8b"
+
+[[route]]
+name = "rerank"
+match_path = "/v1/rerank"
+target_worker = "gpu-rerank"
+
+[[route]]
+name = "audio-transcriptions"
+match_path = "/v1/audio/transcriptions"
+target_worker = "gpu-asr"
+
+[[route]]
+name = "eco-subagent"
+match_header = { "X-Loom-Lane" = "eco" }
+max_tokens_lte = 256
+target_worker = "gpu-primary"
+slot_class = "ephemeral"
+
+[[route]]
+name = "anthropic-messages"
+match_path = "/v1/messages"
+protocol = "anthropic"
+target_worker = "gpu-primary"
+slot_class = "primary"
+
+[[route]]
+name = "primary-coding"
+default = true
+target_worker = "gpu-primary"
+slot_class = "primary"
